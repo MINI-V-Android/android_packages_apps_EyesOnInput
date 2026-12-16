@@ -18,12 +18,14 @@ final class EpisodeIndex {
         final long frameId;
         final long sourceReadyUs;
         final long receivedNs;
+        final long receivedWallMs;
 
         Observation(HttpJpegSource.Frame frame) {
             streamId = frame.streamId;
             frameId = frame.frameId;
             sourceReadyUs = frame.sourceReadyUs;
             receivedNs = frame.receivedNs;
+            receivedWallMs = frame.receivedWallMs;
         }
     }
 
@@ -44,14 +46,14 @@ final class EpisodeIndex {
         final Evidence entry;
         final Observation entryConfirmed;
         Evidence best;
-        Observation lastSeen;
+        Evidence lastSeen;
         long missingFrames;
 
-        Episode(int classId, Evidence entry, Evidence best, Observation lastSeen) {
+        Episode(int classId, Evidence entry, Evidence best, Evidence lastSeen) {
             this.classId = classId;
             this.entry = entry;
             this.best = best;
-            this.entryConfirmed = lastSeen;
+            this.entryConfirmed = lastSeen.observation;
             this.lastSeen = lastSeen;
         }
     }
@@ -118,7 +120,7 @@ final class EpisodeIndex {
 
             state.absent = 0;
             if (state.active != null) {
-                state.active.lastSeen = current;
+                state.active.lastSeen = new Evidence(current, frame.jpeg, boxes, offset);
                 if (boxes[offset + 1] > state.active.best.box[1]) {
                     state.active.best = new Evidence(current, frame.jpeg, boxes, offset);
                     sink.save(state.active, current, "best");
@@ -133,7 +135,8 @@ final class EpisodeIndex {
                 state.bestCandidate = new Evidence(current, frame.jpeg, boxes, offset);
             }
             if (++state.present >= ENTER_FRAMES) {
-                Episode entry = new Episode(CLASSES[i], state.first, state.bestCandidate, current);
+                Episode entry = new Episode(CLASSES[i], state.first, state.bestCandidate,
+                        new Evidence(current, frame.jpeg, boxes, offset));
                 sink.save(entry, current, "entry");
                 state.active = entry;
                 state.resetCandidate();

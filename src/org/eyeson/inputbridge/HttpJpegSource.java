@@ -101,6 +101,7 @@ public final class HttpJpegSource {
         public final long frameId;
         public final long sourceReadyUs;
         public final long receivedNs;
+        public final long receivedWallMs;
         public final byte[] jpeg;
 
         Frame(String streamId, long frameId, long sourceReadyUs, long receivedNs, byte[] jpeg) {
@@ -108,6 +109,7 @@ public final class HttpJpegSource {
             this.frameId = frameId;
             this.sourceReadyUs = sourceReadyUs;
             this.receivedNs = receivedNs;
+            this.receivedWallMs = System.currentTimeMillis();
             this.jpeg = jpeg;
         }
     }

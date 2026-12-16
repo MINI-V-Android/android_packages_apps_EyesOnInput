@@ -36,24 +36,30 @@ final class EyesOnDetectorClient {
             rgba[i * 4 + 2] = (byte) pixel;
             rgba[i * 4 + 3] = (byte) 255;
         }
+        try (ParcelFileDescriptor fd = toMemfd("eyeson-rgba", rgba)) {
+            return IMINIVAIService.Stub.asInterface(binder).submitEyesOnFrame(
+                    frame.streamId, frame.frameId, frame.sourceReadyUs, frame.receivedNs, fd);
+        } catch (RemoteException error) {
+            throw new IOException("EyesOn detector IPC failed", error);
+        }
+    }
+
+    static ParcelFileDescriptor toMemfd(String name, byte[] bytes) throws IOException {
         try {
-            FileDescriptor memory = Os.memfd_create("eyeson-rgba", OsConstants.MFD_CLOEXEC);
+            FileDescriptor memory = Os.memfd_create(name, OsConstants.MFD_CLOEXEC);
             try {
                 int offset = 0;
-                while (offset < rgba.length) {
-                    int count = Os.write(memory, rgba, offset, rgba.length - offset);
+                while (offset < bytes.length) {
+                    int count = Os.write(memory, bytes, offset, bytes.length - offset);
                     if (count <= 0) throw new IOException("Could not write EyesOn frame");
                     offset += count;
                 }
-                try (ParcelFileDescriptor fd = ParcelFileDescriptor.dup(memory)) {
-                    return IMINIVAIService.Stub.asInterface(binder).submitEyesOnFrame(
-                            frame.streamId, frame.frameId, frame.sourceReadyUs, frame.receivedNs, fd);
-                }
+                return ParcelFileDescriptor.dup(memory);
             } finally {
                 Os.close(memory);
             }
-        } catch (ErrnoException | RemoteException error) {
-            throw new IOException("EyesOn detector IPC failed", error);
+        } catch (ErrnoException error) {
+            throw new IOException("Could not create EyesOn frame buffer", error);
         }
     }
 }

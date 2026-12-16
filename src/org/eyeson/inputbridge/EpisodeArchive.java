@@ -39,6 +39,16 @@ final class EpisodeArchive implements EpisodeIndex.Sink {
                     ? entryName : "best-" + episode.best.observation.frameId + ".jpg";
             writeEvidence(folder, entryName, episode.entry.jpeg);
             if (!entryName.equals(bestName)) writeEvidence(folder, bestName, episode.best.jpeg);
+            long lastFrame = episode.lastSeen.observation.frameId;
+            String lastName;
+            if (lastFrame == episode.entry.observation.frameId) {
+                lastName = entryName;
+            } else if (lastFrame == episode.best.observation.frameId) {
+                lastName = bestName;
+            } else {
+                lastName = "last-" + lastFrame + ".jpg";
+                writeEvidence(folder, lastName, episode.lastSeen.jpeg);
+            }
             boolean closed = !("entry".equals(reason) || "best".equals(reason));
 
             try {
@@ -47,7 +57,7 @@ final class EpisodeArchive implements EpisodeIndex.Sink {
                 record.put("entry", evidence(episode.entry, entryName));
                 record.put("entry_confirmation", frame(episode.entryConfirmed));
                 record.put("best", evidence(episode.best, bestName));
-                record.put("last_seen", frame(episode.lastSeen));
+                record.put("last_seen", evidence(episode.lastSeen, lastName));
                 record.put("confirmation", frame(confirmation));
                 record.put("missing_source_frames", episode.missingFrames);
                 record.put("state", closed ? "closed" : "active");
@@ -57,8 +67,9 @@ final class EpisodeArchive implements EpisodeIndex.Sink {
             } catch (JSONException error) {
                 throw new IOException("Invalid episode metadata", error);
             }
-            File[] stale = folder.listFiles(file -> file.getName().startsWith("best-")
-                    && !file.getName().equals(bestName));
+            File[] stale = folder.listFiles(file -> (file.getName().startsWith("best-")
+                    || file.getName().startsWith("last-"))
+                    && !file.getName().equals(bestName) && !file.getName().equals(lastName));
             if (stale != null) {
                 for (File file : stale) file.delete();
             }
@@ -97,6 +108,7 @@ final class EpisodeArchive implements EpisodeIndex.Sink {
         json.put("frame_id", observation.frameId);
         json.put("source_ready_us", observation.sourceReadyUs);
         json.put("received_ns", observation.receivedNs);
+        json.put("received_wall_ms", observation.receivedWallMs);
         return json;
     }
 

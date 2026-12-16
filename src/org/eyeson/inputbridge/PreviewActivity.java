@@ -7,6 +7,9 @@ import android.graphics.Insets;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
+import android.os.RemoteException;
+import android.text.method.ScrollingMovementMethod;
+import org.json.JSONException;
 import android.text.InputType;
 import android.view.WindowInsets;
 import android.widget.Button;
@@ -24,6 +27,13 @@ public final class PreviewActivity extends Activity {
     private TextView status;
     private ImageView preview;
     private volatile Thread worker;
+    private volatile Thread queryWorker;
+    private volatile HttpJpegSource.Frame latestFrame;
+    private EditText question;
+    private Button ask;
+    private Button askCurrent;
+    private TextView answer;
+    private TextView queryStatus;
     private final AtomicBoolean rendering = new AtomicBoolean();
 
     @Override
@@ -68,6 +78,27 @@ public final class PreviewActivity extends Activity {
         preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
         preview.setContentDescription("Latest camera frame");
         column.addView(preview, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout query = new LinearLayout(this);
+        question = new EditText(this);
+        question.setSingleLine();
+        question.setHint("Ask about a scene");
+        query.addView(question, new LinearLayout.LayoutParams(0, -2, 1));
+        ask = new Button(this);
+        ask.setText("Ask");
+        ask.setOnClickListener(view -> ask(false));
+        query.addView(ask);
+        askCurrent = new Button(this);
+        askCurrent.setText("Ask current");
+        askCurrent.setOnClickListener(view -> ask(true));
+        query.addView(askCurrent);
+        column.addView(query);
+
+        queryStatus = new TextView(this);
+        column.addView(queryStatus);
+        answer = new TextView(this);
+        answer.setMaxLines(5);
+        answer.setMovementMethod(ScrollingMovementMethod.getInstance());
+        column.addView(answer);
         setContentView(column);
     }
 
@@ -140,6 +171,7 @@ public final class PreviewActivity extends Activity {
                             if (image == null) {
                                 throw new IOException("JPEG decode failed");
                             }
+                            if (worker == active) latestFrame = frame;
                             String inference = detect(detector, episodes, frame, image);
                             String message = String.format(Locale.ROOT,
                                     "%dx%d  |  frame %d  |  receive gap %.0f ms  |  skipped %d%n%s",
@@ -198,11 +230,54 @@ public final class PreviewActivity extends Activity {
         }
     }
 
+    private void ask(boolean currentOnly) {
+        String text = question.getText().toString().trim();
+        if (text.isEmpty() || text.length() > 1600) {
+            queryStatus.setText("Enter a question up to 1,600 characters.");
+            return;
+        }
+        if (queryWorker != null) return;
+        HttpJpegSource.Frame current = worker == null ? null : latestFrame;
+        answer.setText("");
+        setQueryEnabled(false);
+        queryWorker = new Thread(() -> {
+            Thread active = Thread.currentThread();
+            try {
+                new EyesOnQuery(getFilesDir()).answer(text, current, currentOnly,
+                        status -> queryUpdate(active, () -> queryStatus.setText(status)),
+                        token -> queryUpdate(active, () -> answer.append(token)));
+            } catch (IOException | JSONException | RemoteException | IllegalArgumentException
+                    | SecurityException error) {
+                queryUpdate(active, () -> queryStatus.setText(error.getMessage()));
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+            } finally {
+                queryUpdate(active, () -> {
+                    queryWorker = null;
+                    setQueryEnabled(true);
+                });
+            }
+        }, "EyesOn question");
+        queryWorker.start();
+    }
+
+    private void queryUpdate(Thread active, Runnable update) {
+        runOnUiThread(() -> {
+            if (queryWorker == active) update.run();
+        });
+    }
+
+    private void setQueryEnabled(boolean enabled) {
+        ask.setEnabled(enabled);
+        askCurrent.setEnabled(enabled);
+    }
+
     private void stop() {
         if (worker != null) {
             worker.interrupt();
             worker = null;
         }
+        latestFrame = null;
         preview.setImageDrawable(null);
         status.setText("Stopped");
     }
@@ -210,6 +285,12 @@ public final class PreviewActivity extends Activity {
     @Override
     protected void onStop() {
         stop();
+        if (queryWorker != null) {
+            queryWorker.interrupt();
+            queryWorker = null;
+            queryStatus.setText("Question cancelled");
+            setQueryEnabled(true);
+        }
         super.onStop();
     }
 }
