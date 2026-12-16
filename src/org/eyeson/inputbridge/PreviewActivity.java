@@ -23,7 +23,7 @@ public final class PreviewActivity extends Activity {
     private EditText address;
     private TextView status;
     private ImageView preview;
-    private Thread worker;
+    private volatile Thread worker;
     private final AtomicBoolean rendering = new AtomicBoolean();
 
     @Override
@@ -89,6 +89,21 @@ public final class PreviewActivity extends Activity {
 
     private void poll(HttpJpegSource source) {
         Thread active = Thread.currentThread();
+        EpisodeIndex episodes = new EpisodeIndex(new EpisodeArchive(getFilesDir()));
+        EyesOnDetectorClient detector = new EyesOnDetectorClient();
+        try {
+            poll(source, active, detector, episodes);
+        } finally {
+            try {
+                episodes.finish("stopped");
+            } catch (IOException error) {
+                android.util.Log.e("EyesOnInput", "Could not close episodes", error);
+            }
+        }
+    }
+
+    private void poll(HttpJpegSource source, Thread active, EyesOnDetectorClient detector,
+            EpisodeIndex episodes) {
         long previousNs = 0;
         long previousId = 0;
         long skipped = 0;
@@ -125,14 +140,18 @@ public final class PreviewActivity extends Activity {
                             if (image == null) {
                                 throw new IOException("JPEG decode failed");
                             }
+                            String inference = detect(detector, episodes, frame, image);
                             String message = String.format(Locale.ROOT,
-                                    "%dx%d  |  frame %d  |  receive gap %.0f ms  |  skipped %d",
-                                    image.getWidth(), image.getHeight(), frame.frameId, gapMs, skipped);
+                                    "%dx%d  |  frame %d  |  receive gap %.0f ms  |  skipped %d%n%s",
+                                    image.getWidth(), image.getHeight(), frame.frameId, gapMs, skipped,
+                                    inference);
                             runOnUiThread(() -> {
                                 rendering.set(false);
                                 if (worker == active) {
                                     preview.setImageBitmap(image);
                                     status.setText(message);
+                                } else {
+                                    image.recycle();
                                 }
                             });
                         } catch (IOException error) {
@@ -155,6 +174,27 @@ public final class PreviewActivity extends Activity {
             } catch (InterruptedException stopped) {
                 return;
             }
+        }
+    }
+
+    private String detect(EyesOnDetectorClient detector, EpisodeIndex episodes,
+            HttpJpegSource.Frame frame, Bitmap image) {
+        try {
+            Bundle result = detector.detect(frame, image);
+            if (result == null || result.getInt("status", 2) == 2) return "Vendor CNN unavailable";
+            if (result.getInt("status") == 1) return "Vendor CNN busy";
+            float[] boxes = result.getFloatArray("boxes");
+            if (boxes == null || !frame.streamId.equals(result.getString("stream_id"))
+                    || frame.frameId != result.getLong("frame_id")) {
+                return "Vendor CNN returned an invalid frame";
+            }
+            episodes.update(frame, boxes);
+            return String.format(Locale.ROOT, "HTP %.1f ms  |  %d boxes  |  episodes %d  |  closed %d",
+                    result.getLong("inference_ns") / 1e6, boxes.length / 6,
+                    episodes.startedCount(), episodes.finishedCount());
+        } catch (IOException | IllegalArgumentException | SecurityException error) {
+            android.util.Log.w("EyesOnInput", "Could not index frame " + frame.frameId, error);
+            return "EyesOn indexing unavailable";
         }
     }
 

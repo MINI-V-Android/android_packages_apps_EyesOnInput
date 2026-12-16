@@ -1,0 +1,119 @@
+package org.eyeson.inputbridge;
+
+import android.util.AtomicFile;
+
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.UUID;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/** App-private JPEG evidence and metadata for retrieval. */
+final class EpisodeArchive implements EpisodeIndex.Sink {
+    private static final int MAX_EPISODES = 64;
+    private final File root;
+    private final String session = UUID.randomUUID().toString();
+
+    EpisodeArchive(File files) {
+        root = new File(files, "episodes");
+    }
+
+    @Override
+    public void save(EpisodeIndex.Episode episode, EpisodeIndex.Observation confirmation,
+            String reason) throws IOException {
+        synchronized (EpisodeArchive.class) {
+            File folder = new File(root, session + "-" + episode.classId + "-"
+                    + episode.entry.observation.streamId + "-" + episode.entry.observation.frameId);
+            if (!folder.isDirectory() && !folder.mkdirs()) {
+                throw new IOException("Cannot create EyesOn episode directory");
+            }
+
+            String entryName = "entry.jpg";
+            String bestName = episode.best == episode.entry
+                    ? entryName : "best-" + episode.best.observation.frameId + ".jpg";
+            writeEvidence(folder, entryName, episode.entry.jpeg);
+            if (!entryName.equals(bestName)) writeEvidence(folder, bestName, episode.best.jpeg);
+            boolean closed = !("entry".equals(reason) || "best".equals(reason));
+
+            try {
+                JSONObject record = new JSONObject();
+                record.put("class_id", episode.classId);
+                record.put("entry", evidence(episode.entry, entryName));
+                record.put("entry_confirmation", frame(episode.entryConfirmed));
+                record.put("best", evidence(episode.best, bestName));
+                record.put("last_seen", frame(episode.lastSeen));
+                record.put("confirmation", frame(confirmation));
+                record.put("missing_source_frames", episode.missingFrames);
+                record.put("state", closed ? "closed" : "active");
+                record.put("reason", reason);
+                write(new File(folder, "episode.json"),
+                        record.toString().getBytes(StandardCharsets.UTF_8));
+            } catch (JSONException error) {
+                throw new IOException("Invalid episode metadata", error);
+            }
+            File[] stale = folder.listFiles(file -> file.getName().startsWith("best-")
+                    && !file.getName().equals(bestName));
+            if (stale != null) {
+                for (File file : stale) file.delete();
+            }
+            folder.setLastModified(System.currentTimeMillis());
+            prune();
+        }
+    }
+
+    private void prune() {
+        File[] folders = root.listFiles(File::isDirectory);
+        if (folders == null || folders.length <= MAX_EPISODES) return;
+        Arrays.sort(folders, Comparator.comparingLong(File::lastModified));
+        for (int i = 0; i < folders.length - MAX_EPISODES; i++) {
+            File[] files = folders[i].listFiles(File::isFile);
+            if (files != null) {
+                for (File file : files) file.delete();
+                folders[i].delete();
+            }
+        }
+    }
+
+    private static JSONObject evidence(EpisodeIndex.Evidence evidence, String name)
+            throws JSONException {
+        JSONObject json = frame(evidence.observation);
+        JSONArray box = new JSONArray();
+        for (int i = 2; i < evidence.box.length; i++) box.put(evidence.box[i]);
+        json.put("confidence", evidence.box[1]);
+        json.put("bbox_xyxy_640", box);
+        json.put("jpeg", name);
+        return json;
+    }
+
+    private static JSONObject frame(EpisodeIndex.Observation observation) throws JSONException {
+        JSONObject json = new JSONObject();
+        json.put("stream_id", observation.streamId);
+        json.put("frame_id", observation.frameId);
+        json.put("source_ready_us", observation.sourceReadyUs);
+        json.put("received_ns", observation.receivedNs);
+        return json;
+    }
+
+    private static void writeEvidence(File folder, String name, byte[] jpeg) throws IOException {
+        File file = new File(folder, name);
+        if (!file.isFile()) write(file, jpeg);
+    }
+
+    private static void write(File file, byte[] bytes) throws IOException {
+        AtomicFile atomic = new AtomicFile(file);
+        FileOutputStream output = atomic.startWrite();
+        try {
+            output.write(bytes);
+            atomic.finishWrite(output);
+        } catch (IOException error) {
+            atomic.failWrite(output);
+            throw error;
+        }
+    }
+}
