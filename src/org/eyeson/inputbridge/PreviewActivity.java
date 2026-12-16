@@ -9,6 +9,8 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.os.RemoteException;
 import android.text.method.ScrollingMovementMethod;
+import com.miniv.ai.EyesOnDetectionResult;
+
 import org.json.JSONException;
 import android.text.InputType;
 import android.view.WindowInsets;
@@ -212,17 +214,17 @@ public final class PreviewActivity extends Activity {
     private String detect(EyesOnDetectorClient detector, EpisodeIndex episodes,
             HttpJpegSource.Frame frame, Bitmap image) {
         try {
-            Bundle result = detector.detect(frame, image);
-            if (result == null || result.getInt("status", 2) == 2) return "Vendor CNN unavailable";
-            if (result.getInt("status") == 1) return "Vendor CNN busy";
-            float[] boxes = result.getFloatArray("boxes");
-            if (boxes == null || !frame.streamId.equals(result.getString("stream_id"))
-                    || frame.frameId != result.getLong("frame_id")) {
+            EyesOnDetectionResult result = detector.detect(frame, image);
+            if (result == null || result.status == 2) return "Vendor CNN unavailable";
+            if (result.status == 1) return "Vendor CNN busy";
+            float[] boxes = result.boxes;
+            if (boxes == null || !frame.streamId.equals(result.streamId)
+                    || frame.frameId != result.frameId) {
                 return "Vendor CNN returned an invalid frame";
             }
             episodes.update(frame, boxes);
             return String.format(Locale.ROOT, "HTP %.1f ms  |  %d boxes  |  episodes %d  |  closed %d",
-                    result.getLong("inference_ns") / 1e6, boxes.length / 6,
+                    result.inferenceNs / 1e6, boxes.length / 6,
                     episodes.startedCount(), episodes.finishedCount());
         } catch (IOException | IllegalArgumentException | SecurityException error) {
             android.util.Log.w("EyesOnInput", "Could not index frame " + frame.frameId, error);

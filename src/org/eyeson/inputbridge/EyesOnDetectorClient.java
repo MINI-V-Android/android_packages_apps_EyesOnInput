@@ -1,7 +1,6 @@
 package org.eyeson.inputbridge;
 
 import android.graphics.Bitmap;
-import android.os.Bundle;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
 import android.os.RemoteException;
@@ -10,6 +9,7 @@ import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
 
+import com.miniv.ai.EyesOnDetectionResult;
 import com.miniv.ai.IMINIVAIService;
 
 import java.io.FileDescriptor;
@@ -20,7 +20,7 @@ final class EyesOnDetectorClient {
     private final int[] pixels = new int[SIDE * SIDE];
     private final byte[] rgba = new byte[pixels.length * 4];
 
-    Bundle detect(HttpJpegSource.Frame frame, Bitmap preview) throws IOException {
+    EyesOnDetectionResult detect(HttpJpegSource.Frame frame, Bitmap preview) throws IOException {
         IBinder binder = ServiceManager.checkService("miniv_ai");
         if (binder == null) return null;
         Bitmap scaled = Bitmap.createScaledBitmap(preview, SIDE, SIDE, true);
