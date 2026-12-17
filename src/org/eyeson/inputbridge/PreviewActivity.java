@@ -122,7 +122,8 @@ public final class PreviewActivity extends Activity {
 
     private void poll(HttpJpegSource source) {
         Thread active = Thread.currentThread();
-        EpisodeIndex episodes = new EpisodeIndex(new EpisodeArchive(getFilesDir()));
+        EpisodeDiskWriter writer = new EpisodeDiskWriter(new EpisodeArchive(getFilesDir()));
+        EpisodeIndex episodes = new EpisodeIndex(writer);
         EyesOnDetectorClient detector = new EyesOnDetectorClient();
         try {
             poll(source, active, detector, episodes);

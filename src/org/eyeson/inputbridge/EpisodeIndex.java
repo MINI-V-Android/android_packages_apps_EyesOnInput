@@ -56,6 +56,16 @@ final class EpisodeIndex {
             this.entryConfirmed = lastSeen.observation;
             this.lastSeen = lastSeen;
         }
+
+        // Observations and evidence buffers are shared read-only with the disk writer.
+        Episode(Episode source) {
+            classId = source.classId;
+            entry = source.entry;
+            entryConfirmed = source.entryConfirmed;
+            best = source.best;
+            lastSeen = source.lastSeen;
+            missingFrames = source.missingFrames;
+        }
     }
 
     private static final class ClassState {

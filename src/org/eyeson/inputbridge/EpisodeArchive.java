@@ -8,7 +8,9 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -16,7 +18,9 @@ import org.json.JSONObject;
 
 /** App-private JPEG evidence and metadata for retrieval. */
 final class EpisodeArchive implements EpisodeIndex.Sink {
-    private static final int MAX_EPISODES = 64;
+    private static final int MAX_INACTIVE_EPISODES = 1_000;
+    // Only episodes tracked by the current process are exempt from disk retention.
+    private static final Set<File> activeFolders = ConcurrentHashMap.newKeySet();
     private final File root;
     private final String session = UUID.randomUUID().toString();
 
@@ -27,9 +31,31 @@ final class EpisodeArchive implements EpisodeIndex.Sink {
     @Override
     public void save(EpisodeIndex.Episode episode, EpisodeIndex.Observation confirmation,
             String reason) throws IOException {
+        File folder = folderFor(episode);
+        updateActive(folder, isClosed(reason));
+        writeEpisode(folder, episode, confirmation, reason);
+    }
+
+    File folderFor(EpisodeIndex.Episode episode) {
+        return new File(root, session + "-" + episode.classId + "-"
+                + episode.entry.observation.streamId + "-" + episode.entry.observation.frameId);
+    }
+
+    static boolean isClosed(String reason) {
+        return !("entry".equals(reason) || "best".equals(reason));
+    }
+
+    void updateActive(File folder, boolean closed) {
+        if (closed) {
+            activeFolders.remove(folder);
+        } else {
+            activeFolders.add(folder);
+        }
+    }
+
+    void writeEpisode(File folder, EpisodeIndex.Episode episode,
+            EpisodeIndex.Observation confirmation, String reason) throws IOException {
         synchronized (EpisodeArchive.class) {
-            File folder = new File(root, session + "-" + episode.classId + "-"
-                    + episode.entry.observation.streamId + "-" + episode.entry.observation.frameId);
             if (!folder.isDirectory() && !folder.mkdirs()) {
                 throw new IOException("Cannot create EyesOn episode directory");
             }
@@ -49,7 +75,7 @@ final class EpisodeArchive implements EpisodeIndex.Sink {
                 lastName = "last-" + lastFrame + ".jpg";
                 writeEvidence(folder, lastName, episode.lastSeen.jpeg);
             }
-            boolean closed = !("entry".equals(reason) || "best".equals(reason));
+            boolean closed = isClosed(reason);
 
             try {
                 JSONObject record = new JSONObject();
@@ -74,15 +100,17 @@ final class EpisodeArchive implements EpisodeIndex.Sink {
                 for (File file : stale) file.delete();
             }
             folder.setLastModified(System.currentTimeMillis());
-            prune();
+            if (closed) prune();
         }
     }
 
     private void prune() {
-        File[] folders = root.listFiles(File::isDirectory);
-        if (folders == null || folders.length <= MAX_EPISODES) return;
-        Arrays.sort(folders, Comparator.comparingLong(File::lastModified));
-        for (int i = 0; i < folders.length - MAX_EPISODES; i++) {
+        File[] folders = root.listFiles(
+                file -> file.isDirectory() && !activeFolders.contains(file));
+        if (folders == null || folders.length <= MAX_INACTIVE_EPISODES) return;
+        Arrays.sort(folders, Comparator.comparingLong(File::lastModified).thenComparing(File::getName));
+        for (int i = 0; i < folders.length - MAX_INACTIVE_EPISODES; i++) {
+            if (activeFolders.contains(folders[i])) continue;
             File[] files = folders[i].listFiles(File::isFile);
             if (files != null) {
                 for (File file : files) file.delete();
