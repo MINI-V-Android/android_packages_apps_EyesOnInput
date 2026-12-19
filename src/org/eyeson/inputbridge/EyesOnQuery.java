@@ -25,8 +25,10 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -37,7 +39,7 @@ import java.util.regex.Pattern;
 final class EyesOnQuery {
     private static final String TAG = "EyesOnQuery";
     private static final int MAX_JPEG = 1024 * 1024;
-    private static final String ROUTE = "current|latest|earliest|previous";
+    private static final String ROUTE = "current|best|latest|earliest|previous";
     private static final long MAX_AGE_SECONDS = 365L * 24 * 60 * 60;
     private static final Pattern SEARCH_KEY = Pattern.compile(
             "(person|bottle|cup|cell_phone|-)\\h*\\|\\h*(" + ROUTE
@@ -52,8 +54,9 @@ final class EyesOnQuery {
             Convert a wearable-camera question to one search key. Do not answer the question.
             Output exactly one line: object|first_frame|second_frame|age_seconds
             Object: person, bottle, cup, cell_phone, or - for the whole scene or another object.
-            Frame: current for the live view, latest for the newest saved observation,
-            earliest for the oldest saved observation, previous for the observation before latest.
+            Frame: current for the live view; best for a saved observation with no requested order;
+            latest for the newest saved observation, earliest for the oldest, previous for the one before latest.
+            Did you see, have you seen, and earlier ask about saved observations unless they specify right now.
             Use one frame unless the question explicitly asks about a change, comparison, or two views.
             A description or attribute of a single observation uses - in the second slot.
             "Most recent", "last seen", and "earlier" together still describe one saved observation: latest.
@@ -61,12 +64,14 @@ final class EyesOnQuery {
             Use age_seconds only for an explicit time window; otherwise output 0.
             Q: What is the person wearing right now?
             Key: person|current|-|0
+            Q: Did you see a cup? If you saw it, describe it.
+            Key: cup|best|-|0
             Q: What did the most recent cup seen earlier look like?
             Key: cup|latest|-|0
             Q: Compare the first phone I saw with the most recent phone.
             Key: cell_phone|earliest|latest|0
             Q: What did the bottle I saw in the last five minutes look like?
-            Key: bottle|latest|-|300
+            Key: bottle|best|-|300
             """;
 
     private final File episodes;
@@ -81,13 +86,18 @@ final class EyesOnQuery {
         final long time;
         final boolean knownTime;
         final byte[] jpeg;
+        final String episode;
+        final double confidence;
 
-        Evidence(String streamId, long frameId, long time, boolean knownTime, byte[] jpeg) {
+        Evidence(String streamId, long frameId, long time, boolean knownTime, byte[] jpeg,
+                String episode, double confidence) {
             this.streamId = streamId;
             this.frameId = frameId;
             this.time = time;
             this.knownTime = knownTime;
             this.jpeg = jpeg;
+            this.episode = episode;
+            this.confidence = confidence;
         }
 
         boolean sameFrame(Evidence other) {
@@ -135,7 +145,9 @@ final class EyesOnQuery {
                 image.jpeg = EyesOnDetectorClient.toMemfd("eyeson-jpeg", frame.jpeg);
                 images[index] = image;
                 Log.i(TAG, "query=" + request + " evidence=" + index + " stream=" + frame.streamId
-                        + " frame=" + frame.frameId + " bytes=" + frame.jpeg.length);
+                        + " frame=" + frame.frameId + " bytes=" + frame.jpeg.length
+                        + (frame.episode == null ? " source=live" : " source=archive episode="
+                                + frame.episode + " confidence=" + frame.confidence));
             }
             onStatus.accept("Reading " + selected.size() + " frame(s)…");
             stream(service, request, withFrameTimes(question, selected), images, onToken);
@@ -160,10 +172,11 @@ final class EyesOnQuery {
             key = parseSearchKey(requestIntent(service,
                     "Output four pipe-separated fields with no JSON or prose.\n" + prompt));
         }
-        if (useOnlyLatest(question, key.getJSONArray("frames"))) {
+        String candidate = key.toString();
+        applyQuestionConstraints(question, key);
+        if (!candidate.equals(key.toString())) {
             Log.i(TAG, "query=" + request + " event=search_key_adjusted"
-                    + " reason=single_latest_observation candidate=" + key);
-            key.put("frames", new JSONArray().put("latest"));
+                    + " reason=question_constraints candidate=" + candidate);
         }
         Log.i(TAG, "query=" + request + " event=intent_ready elapsed_ms="
                 + (SystemClock.elapsedRealtime() - start));
@@ -217,6 +230,15 @@ final class EyesOnQuery {
                 .put("frames", frames).put("max_age_s", age);
     }
 
+    static void applyQuestionConstraints(String question, JSONObject key) throws JSONException, IOException {
+        long age = EyesOnQueryTime.ageSeconds(question);
+        if (age > MAX_AGE_SECONDS) throw new IOException("Invalid query time window");
+        key.put("max_age_s", age);
+        String route = EyesOnQueryTime.savedRoute(question, age);
+        if (route == null && useOnlyLatest(question, key.getJSONArray("frames"))) route = "latest";
+        if (route != null) key.put("frames", new JSONArray().put(route));
+    }
+
     static boolean useOnlyLatest(String question, JSONArray frames) {
         return frames.length() == 2
                 && ("latest".equals(frames.optString(0)) || "latest".equals(frames.optString(1)))
@@ -239,8 +261,10 @@ final class EyesOnQuery {
                     if (current == null || now - current.receivedWallMs > 3000) {
                         throw new IOException("No recent live frame");
                     }
-                    next = new Evidence(current.streamId, current.frameId, current.receivedWallMs, true, current.jpeg);
+                    next = new Evidence(current.streamId, current.frameId, current.receivedWallMs, true,
+                            current.jpeg, null, -1);
                     break;
+                case "best":
                 case "latest":
                 case "earliest":
                 case "previous":
@@ -258,12 +282,20 @@ final class EyesOnQuery {
         return selected;
     }
 
+    private record Candidate(File file, String stream, long frame, long time, boolean knownTime,
+            double confidence) {}
+
     private Evidence retrieve(int classId, String route, long cutoff, long now, List<Evidence> omit)
             throws IOException {
-        record Candidate(File file, String stream, long frame, long time, boolean knownTime) {}
+        boolean byConfidence = route.equals("best") && classId >= 0;
+        Comparator<Candidate> timeOrder = Comparator.comparingLong(Candidate::time)
+                .thenComparing(Candidate::stream).thenComparingLong(Candidate::frame);
+        Comparator<Candidate> order = byConfidence
+                ? Comparator.comparingDouble(Candidate::confidence).thenComparing(timeOrder).reversed()
+                : route.equals("earliest") ? timeOrder : timeOrder.reversed();
         synchronized (EpisodeArchive.class) {
             File[] folders = episodes.listFiles(File::isDirectory);
-            List<Candidate> options = new ArrayList<>();
+            Map<String, Candidate> options = new LinkedHashMap<>();
             if (folders != null) for (File folder : folders) {
                 File record = new File(folder, "episode.json");
                 if (!record.isFile() || record.length() > 16384) continue;
@@ -271,37 +303,60 @@ final class EyesOnQuery {
                     JSONObject meta = new JSONObject(new String(Files.readAllBytes(record.toPath()),
                             StandardCharsets.UTF_8));
                     if (classId >= 0 && meta.optInt("class_id", -1) != classId) continue;
-                    JSONObject image = meta.optJSONObject(route.equals("earliest") ? "entry" : "last_seen");
-                    if (image == null || !image.has("jpeg")) image = meta.getJSONObject("best");
-                    String name = image.getString("jpeg");
-                    if (!name.matches("entry\\.jpg|(best|last)-[0-9]+\\.jpg")) continue;
-                    long time = image.optLong("received_wall_ms", 0);
-                    boolean knownTime = time > 0;
-                    if (!knownTime && cutoff != 0) continue;
-                    if (time == 0) time = record.lastModified();
-                    long frameId = image.getLong("frame_id");
-                    String stream = image.getString("stream_id");
-                    if (time < cutoff || time > now || frameId <= 0 || !stream.matches("[a-f0-9]{32}")) continue;
-                    if (omit.stream().anyMatch(e -> e.frameId == frameId && e.streamId.equals(stream))) continue;
-                    File jpeg = new File(folder, name);
-                    if (jpeg.isFile() && jpeg.length() >= 4 && jpeg.length() <= MAX_JPEG) {
-                        if (options.stream().noneMatch(e -> e.frame() == frameId && e.stream().equals(stream))) {
-                            options.add(new Candidate(jpeg, stream, frameId, time, knownTime));
+                    if (byConfidence) {
+                        for (String role : List.of("best", "last_seen", "entry")) {
+                            addCandidate(options, record, meta.optJSONObject(role), cutoff, now, omit, order);
                         }
+                    } else {
+                        JSONObject image = meta.optJSONObject(route.equals("earliest") ? "entry" : "last_seen");
+                        if (image == null || !image.has("jpeg")) image = meta.optJSONObject("best");
+                        addCandidate(options, record, image, cutoff, now, omit, order);
                     }
                 } catch (IOException | JSONException ignored) {
                     // Ignore incomplete or older records whose JPEG has been pruned.
                 }
             }
-            Comparator<Candidate> timeOrder = Comparator.comparingLong(Candidate::time)
-                    .thenComparing(Candidate::stream).thenComparingLong(Candidate::frame);
-            options.sort(route.equals("earliest") ? timeOrder : timeOrder.reversed());
+            List<Candidate> ranked = new ArrayList<>(options.values());
+            ranked.sort(order);
             int index = route.equals("previous") && omit.isEmpty() ? 1 : 0;
-            if (options.size() <= index) throw new IOException("No saved frame matches this question");
-            Candidate image = options.get(index);
-            return new Evidence(image.stream(), image.frame(), image.time(), image.knownTime(),
-                    Files.readAllBytes(image.file().toPath()));
+            while (index < ranked.size()) {
+                Candidate image = ranked.get(index++);
+                byte[] jpeg;
+                try {
+                    jpeg = Files.readAllBytes(image.file().toPath());
+                } catch (IOException unreadable) {
+                    continue;
+                }
+                if (jpeg.length < 4 || jpeg.length > MAX_JPEG || jpeg[0] != (byte) 0xff
+                        || jpeg[1] != (byte) 0xd8 || jpeg[jpeg.length - 2] != (byte) 0xff
+                        || jpeg[jpeg.length - 1] != (byte) 0xd9) continue;
+                return new Evidence(image.stream(), image.frame(), image.time(), image.knownTime(), jpeg,
+                        image.file().getParentFile().getName(), image.confidence());
+            }
+            throw new IOException("No saved frame matches this question");
         }
+    }
+
+    private static void addCandidate(Map<String, Candidate> options, File record, JSONObject image,
+            long cutoff, long now, List<Evidence> omit, Comparator<Candidate> order) {
+        if (image == null) return;
+        String name = image.optString("jpeg");
+        if (!name.matches("entry\\.jpg|(best|last)-[0-9]+\\.jpg")) return;
+        long time = image.optLong("received_wall_ms", 0);
+        boolean knownTime = time > 0;
+        if (!knownTime && cutoff != 0) return;
+        if (time == 0) time = record.lastModified();
+        long frameId = image.optLong("frame_id", 0);
+        String stream = image.optString("stream_id");
+        if (time < cutoff || time > now || frameId <= 0 || !stream.matches("[a-f0-9]{32}")) return;
+        if (omit.stream().anyMatch(e -> e.frameId == frameId && e.streamId.equals(stream))) return;
+        File jpeg = new File(record.getParentFile(), name);
+        if (!jpeg.isFile() || jpeg.length() < 4 || jpeg.length() > MAX_JPEG) return;
+        double confidence = image.optDouble("confidence", -1);
+        if (!Double.isFinite(confidence) || confidence < 0 || confidence > 1) confidence = -1;
+        Candidate candidate = new Candidate(jpeg, stream, frameId, time, knownTime, confidence);
+        options.merge(stream + "/" + frameId, candidate,
+                (a, b) -> order.compare(a, b) <= 0 ? a : b);
     }
 
     private static int classId(String value) {
