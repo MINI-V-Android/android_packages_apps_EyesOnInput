@@ -21,8 +21,11 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.Instant;
+import java.time.LocalDate;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.LinkedHashMap;
@@ -150,7 +153,11 @@ final class EyesOnQuery {
                                 + frame.episode + " confidence=" + frame.confidence));
             }
             onStatus.accept("Reading " + selected.size() + " frame(s)…");
-            stream(service, request, withFrameTimes(question, selected), images, onToken);
+            TimeContext time = withFrameTimes(question, selected, now);
+            EyesOnTemporalReply reply = selected.size() == 2
+                    ? new EyesOnTemporalReply(question, time.labels(), time.korean(), onToken) : null;
+            stream(service, request, time.prompt(), images, reply == null ? onToken : reply);
+            if (reply != null) reply.finish();
             onStatus.accept("Evidence: " + evidenceLabel(selected));
             Log.i(TAG, "query=" + request + " status=ok elapsed_ms="
                     + (SystemClock.elapsedRealtime() - started));
@@ -402,18 +409,64 @@ final class EyesOnQuery {
         }
     }
 
-    private static String withFrameTimes(String question, List<Evidence> frames) {
-        DateTimeFormatter format = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss z")
-                .withZone(ZoneId.systemDefault());
-        StringBuilder grounded = new StringBuilder(question);
-        grounded.append("\nPhone receipt times for the selected frames:");
-        for (int index = 0; index < frames.size(); index++) {
-            Evidence evidence = frames.get(index);
-            grounded.append("\nImage ").append(index + 1).append(": ")
-                    .append(evidence.knownTime ? format.format(Instant.ofEpochMilli(evidence.time)) : "unknown");
+    private record TimeContext(String prompt, List<String> labels, boolean korean) {}
+
+    private static TimeContext withFrameTimes(String question, List<Evidence> frames, long queryTime) {
+        ZoneId zone = ZoneId.systemDefault();
+        LocalDate queryDate = Instant.ofEpochMilli(queryTime).atZone(zone).toLocalDate();
+        boolean korean = question.codePoints().anyMatch(cp -> Character.UnicodeScript.of(cp)
+                == Character.UnicodeScript.HANGUL);
+        List<String> observationTimes = new ArrayList<>(frames.size());
+        for (Evidence frame : frames) {
+            observationTimes.add(frame.knownTime ? observationTime(frame.time, zone, queryDate, korean) : null);
         }
-        grounded.append("\nUse those timestamps for time questions. Do not infer exact event times.");
-        return grounded.toString();
+        boolean sameSavedMinute = frames.size() == 2 && frames.get(0).episode != null
+                && frames.get(1).episode != null && observationTimes.get(0) != null
+                && observationTimes.get(0).equals(observationTimes.get(1));
+        List<String> labels = new ArrayList<>(frames.size());
+        StringBuilder grounded = new StringBuilder(question)
+                .append("\nTime labels for the attached scenes (phone local time, minute precision):");
+        for (int index = 0; index < frames.size(); index++) {
+            Evidence frame = frames.get(index);
+            String time = observationTimes.get(index);
+            boolean live = frame.episode == null;
+            String label;
+            if (live) {
+                label = korean ? "지금" : "now";
+            } else if (time == null) {
+                label = korean ? "전에 저장한 장면(시각 미상)" : "in the saved scene (time unknown)";
+            } else if (sameSavedMinute) {
+                label = korean ? time + (index == 0 ? " 먼저" : " 나중에")
+                        : (index == 0 ? "earlier " : "later ") + time;
+            } else {
+                label = time;
+            }
+            labels.add(label);
+            grounded.append("\nImage ").append(index + 1).append(" time label: ").append(JSONObject.quote(label));
+            if (live && time != null) grounded.append(" (observed ").append(time).append(")");
+        }
+        grounded.append(korean ? "\nAnswer in Korean. " : "\nAnswer in the question's language. ")
+                .append("Use each scene's time label in natural speech. "
+                + "For a comparison, use both labels in the answer. Keep times approximate. "
+                + "If the target is not visible at a time, say so for that time.");
+        return new TimeContext(grounded.toString(), labels, korean);
+    }
+
+    private static String observationTime(long millis, ZoneId zone, LocalDate queryDate, boolean korean) {
+        ZonedDateTime minute = Instant.ofEpochMilli(millis).atZone(zone).truncatedTo(ChronoUnit.MINUTES);
+        LocalDate date = minute.toLocalDate();
+        Locale locale = korean ? Locale.KOREAN : Locale.ENGLISH;
+        String day = "";
+        if (date.equals(queryDate.minusDays(1))) {
+            day = korean ? "어제 " : "yesterday ";
+        } else if (!date.equals(queryDate)) {
+            String pattern = date.getYear() == queryDate.getYear() ? (korean ? "M월 d일 " : "MMM d ")
+                    : (korean ? "yyyy년 M월 d일 " : "MMM d, yyyy ");
+            day = (korean ? "" : "on ") + date.format(DateTimeFormatter.ofPattern(pattern, locale));
+        }
+        String pattern = korean ? (minute.getMinute() == 0 ? "a h시" : "a h시 m분") : "h:mm a";
+        String clock = minute.format(DateTimeFormatter.ofPattern(pattern, locale));
+        return korean ? day + clock + "쯤" : day + "around " + clock;
     }
 
     private static String evidenceLabel(List<Evidence> frames) {
