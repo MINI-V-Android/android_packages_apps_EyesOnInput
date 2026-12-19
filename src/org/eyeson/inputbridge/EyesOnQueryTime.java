@@ -1,6 +1,7 @@
 package org.eyeson.inputbridge;
 
 import java.util.Locale;
+import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -27,6 +28,17 @@ final class EyesOnQueryTime {
     private static final Pattern PREVIOUS = Pattern.compile(
             "\\b(?:previous (?:" + OBJECT_OR_VIEW + ")|second[- ]most[- ]recent)\\b|두 번째로 최근",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern TODAY = Pattern.compile("\\btoday\\b|오늘", Pattern.CASE_INSENSITIVE);
+    private static final Pattern OTHER_DAY = Pattern.compile(
+            "\\b(?:yesterday|tomorrow|last night)\\b|어제|그제|내일", Pattern.CASE_INSENSITIVE);
+    private static final Pattern FIRST_AND_LAST = Pattern.compile(
+            "\\b(?:first|earliest)\\s+and\\s+(?:last|latest)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Map<String, Pattern> OBJECT_NAMES = Map.of(
+            "cell_phone", Pattern.compile("\\b(?:(?:cell|mobile)[ _-]phones?|phones?|smartphones?|iphones?)\\b"
+                    + "|휴대폰|핸드폰|스마트폰|아이폰|폰(?=\\s|[을를이은과도]|$)", Pattern.CASE_INSENSITIVE),
+            "cup", Pattern.compile("\\b(?:cups?|mugs?)\\b|컵|머그", Pattern.CASE_INSENSITIVE),
+            "bottle", Pattern.compile("\\bbottles?\\b|물병|생수병|음료병", Pattern.CASE_INSENSITIVE),
+            "person", Pattern.compile("\\b(?:person|people)\\b|사람", Pattern.CASE_INSENSITIVE));
     private static final String EN_DURATION = "([0-9]{1,8}|a|an|one|two|three|four|five|six|seven|eight"
             + "|nine|ten|fifteen|twenty|thirty|sixty)\\s*(seconds?|secs?|minutes?|mins?|hours?|hrs?|days?)";
     private static final Pattern EN_WINDOW = Pattern.compile(
@@ -38,6 +50,27 @@ final class EyesOnQueryTime {
 
     private EyesOnQueryTime() {}
 
+    static boolean todayOnly(String question) {
+        return TODAY.matcher(question).find() && !OTHER_DAY.matcher(question).find();
+    }
+
+    static boolean todayEndpoints(String question) {
+        return todayOnly(question) && !PRESENT.matcher(question).find()
+                && (FIRST_AND_LAST.matcher(question).find()
+                    || (EARLIEST.matcher(question).find() && LATEST.matcher(question).find()));
+    }
+
+    static String todayComparisonClass(String question) {
+        if (!todayEndpoints(question)) return null;
+        String subject = null;
+        for (Map.Entry<String, Pattern> entry : OBJECT_NAMES.entrySet()) {
+            if (!entry.getValue().matcher(question).find()) continue;
+            if (subject != null) return null;
+            subject = entry.getKey();
+        }
+        return subject;
+    }
+
     static String savedRoute(String question, long ageSeconds) {
         if (PRESENT.matcher(question).find() || COMPARISON.matcher(question).find()) return null;
         boolean earliest = EARLIEST.matcher(question).find();
@@ -47,7 +80,7 @@ final class EyesOnQueryTime {
         if (earliest) return "earliest";
         if (latest) return "latest";
         if (previous) return "previous";
-        return ageSeconds > 0 || PAST.matcher(question).find() ? "best" : null;
+        return ageSeconds > 0 || todayOnly(question) || PAST.matcher(question).find() ? "best" : null;
     }
 
     static long ageSeconds(String question) {

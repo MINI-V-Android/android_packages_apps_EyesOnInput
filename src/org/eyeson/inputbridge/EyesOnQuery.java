@@ -150,7 +150,8 @@ final class EyesOnQuery {
                 Log.i(TAG, "query=" + request + " evidence=" + index + " stream=" + frame.streamId
                         + " frame=" + frame.frameId + " bytes=" + frame.jpeg.length
                         + (frame.episode == null ? " source=live" : " source=archive episode="
-                                + frame.episode + " confidence=" + frame.confidence));
+                                + frame.episode + " confidence=" + frame.confidence)
+                        + (frame.knownTime ? " received_wall_ms=" + frame.time : ""));
             }
             onStatus.accept("Reading " + selected.size() + " frame(s)…");
             TimeContext time = withFrameTimes(question, selected, now);
@@ -169,6 +170,14 @@ final class EyesOnQuery {
     private static JSONObject resolveIntent(IMINIVAIService service, String question, String request)
             throws RemoteException, IOException, InterruptedException, JSONException {
         long start = SystemClock.elapsedRealtime();
+        String subject = EyesOnQueryTime.todayComparisonClass(question);
+        if (subject != null) {
+            JSONObject key = parseSearchKey(subject + "|earliest|latest|0");
+            applyQuestionConstraints(question, key);
+            Log.i(TAG, "query=" + request + " event=intent_ready source=question_constraints elapsed_ms="
+                    + (SystemClock.elapsedRealtime() - start));
+            return key;
+        }
         String prompt = INTENT_PROMPT + "Q: " + JSONObject.quote(question) + "\nKey:";
         String output = requestIntent(service, prompt);
         JSONObject key;
@@ -241,6 +250,11 @@ final class EyesOnQuery {
         long age = EyesOnQueryTime.ageSeconds(question);
         if (age > MAX_AGE_SECONDS) throw new IOException("Invalid query time window");
         key.put("max_age_s", age);
+        if (EyesOnQueryTime.todayOnly(question)) key.put("day", "today");
+        if (EyesOnQueryTime.todayEndpoints(question)) {
+            key.put("frames", new JSONArray().put("earliest").put("latest"));
+            return;
+        }
         String route = EyesOnQueryTime.savedRoute(question, age);
         if (route == null && useOnlyLatest(question, key.getJSONArray("frames"))) route = "latest";
         if (route != null) key.put("frames", new JSONArray().put(route));
@@ -259,13 +273,20 @@ final class EyesOnQuery {
         int classId = classId(intent.optString("class"));
         long seconds = intent.getLong("max_age_s");
         long cutoff = seconds > 0 ? now - seconds * 1000 : 0;
+        boolean today = "today".equals(intent.optString("day"));
+        if (today) {
+            ZoneId zone = ZoneId.systemDefault();
+            LocalDate date = Instant.ofEpochMilli(now).atZone(zone).toLocalDate();
+            cutoff = Math.max(cutoff, date.atStartOfDay(zone).toInstant().toEpochMilli());
+        }
         List<Evidence> selected = new ArrayList<>();
         for (int index = 0; index < frames.length(); index++) {
             String route = frames.getString(index);
             Evidence next;
             switch (route) {
                 case "current":
-                    if (current == null || now - current.receivedWallMs > 3000) {
+                    if (current == null || now - current.receivedWallMs > 3000
+                            || (today && current.receivedWallMs < cutoff)) {
                         throw new IOException("No recent live frame");
                     }
                     next = new Evidence(current.streamId, current.frameId, current.receivedWallMs, true,
@@ -275,7 +296,7 @@ final class EyesOnQuery {
                 case "latest":
                 case "earliest":
                 case "previous":
-                    next = retrieve(classId, route, cutoff, now, selected);
+                    next = retrieve(classId, route, cutoff, now, selected, today);
                     break;
                 default:
                     throw new IOException("Unknown evidence route");
@@ -292,9 +313,12 @@ final class EyesOnQuery {
     private record Candidate(File file, String stream, long frame, long time, boolean knownTime,
             double confidence) {}
 
-    private Evidence retrieve(int classId, String route, long cutoff, long now, List<Evidence> omit)
-            throws IOException {
+    private Evidence retrieve(int classId, String route, long cutoff, long now, List<Evidence> omit,
+            boolean today) throws IOException {
         boolean byConfidence = route.equals("best") && classId >= 0;
+        // A day's first saved frame may be inside an episode that started the previous day.
+        boolean allRepresentatives = byConfidence || (today
+                && (route.equals("earliest") || route.equals("latest")));
         Comparator<Candidate> timeOrder = Comparator.comparingLong(Candidate::time)
                 .thenComparing(Candidate::stream).thenComparingLong(Candidate::frame);
         Comparator<Candidate> order = byConfidence
@@ -310,7 +334,7 @@ final class EyesOnQuery {
                     JSONObject meta = new JSONObject(new String(Files.readAllBytes(record.toPath()),
                             StandardCharsets.UTF_8));
                     if (classId >= 0 && meta.optInt("class_id", -1) != classId) continue;
-                    if (byConfidence) {
+                    if (allRepresentatives) {
                         for (String role : List.of("best", "last_seen", "entry")) {
                             addCandidate(options, record, meta.optJSONObject(role), cutoff, now, omit, order);
                         }
@@ -459,6 +483,8 @@ final class EyesOnQuery {
         String day = "";
         if (date.equals(queryDate.minusDays(1))) {
             day = korean ? "어제 " : "yesterday ";
+        } else if (date.equals(queryDate.minusDays(2))) {
+            day = korean ? "그제 " : "the day before yesterday ";
         } else if (!date.equals(queryDate)) {
             String pattern = date.getYear() == queryDate.getYear() ? (korean ? "M월 d일 " : "MMM d ")
                     : (korean ? "yyyy년 M월 d일 " : "MMM d, yyyy ");
