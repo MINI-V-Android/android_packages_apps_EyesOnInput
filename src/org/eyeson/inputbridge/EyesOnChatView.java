@@ -1,11 +1,12 @@
 package org.eyeson.inputbridge;
 
 import android.content.Context;
-import android.content.res.Configuration;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
 import android.text.InputFilter;
 import android.text.TextUtils;
@@ -30,28 +31,22 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 final class EyesOnChatView extends LinearLayout {
     private static final int REPLY_ACTION = 0x00e95001;
 
     static final class Palette {
-        final boolean dark;
-        final int background, surface, outline, fg, dim, accent, accentText, sent, field, error;
-
-        Palette(Context context) {
-            dark = (context.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
-                    == Configuration.UI_MODE_NIGHT_YES;
-            background = dark ? 0xff101514 : 0xfff6f8f7;
-            surface = dark ? 0xff202926 : 0xffffffff;
-            outline = dark ? 0xff354541 : 0xffdce5e0;
-            fg = dark ? 0xffeef4f0 : 0xff18231e;
-            dim = dark ? 0xffadbfb6 : 0xff506459;
-            accent = dark ? 0xff8be1bb : 0xff006b4a;
-            accentText = dark ? 0xff062e20 : Color.WHITE;
-            sent = dark ? 0xff193f31 : 0xffd5f1e3;
-            field = dark ? 0xff1b2421 : 0xffebf1ed;
-            error = dark ? 0xffffb7aa : 0xffa52d20;
-        }
+        final int background = Color.WHITE;
+        final int surface = Color.WHITE;
+        final int outline = Color.BLACK;
+        final int rule = 0xffd9d9d9;
+        final int fg = 0xff111111;
+        final int dim = 0xff555555;
+        final int accent = Color.BLACK;
+        final int accentText = Color.WHITE;
+        final int sent = 0xff111111;
+        final int field = Color.WHITE;
     }
 
     static final class Entry {
@@ -61,7 +56,7 @@ final class EyesOnChatView extends LinearLayout {
         String answer = "";
         String error;
         String status = "Finding evidence…";
-        String searchKey;
+        List<EyesOnEvidenceLabel> evidence = List.of();
         boolean pending = true;
         EyesOnQuery.Trace unsavedTrace;
 
@@ -70,7 +65,7 @@ final class EyesOnChatView extends LinearLayout {
             this.replyTo = replyTo;
         }
 
-        boolean hasDetails() { return !pending && searchKey != null; }
+        boolean hasDetails() { return !pending && !evidence.isEmpty(); }
 
         boolean canReply() { return !pending && error == null && !answer.isBlank(); }
     }
@@ -103,7 +98,7 @@ final class EyesOnChatView extends LinearLayout {
         transcript.setSelector(new ColorDrawable(Color.TRANSPARENT));
         transcript.setStackFromBottom(true);
         transcript.setTranscriptMode(ListView.TRANSCRIPT_MODE_NORMAL);
-        transcript.setPadding(dp(context, 13), dp(context, 8), dp(context, 13), dp(context, 8));
+        transcript.setPadding(dp(context, 16), dp(context, 7), dp(context, 16), dp(context, 10));
         transcript.setClipToPadding(false);
         transcriptPanel.addView(transcript, new FrameLayout.LayoutParams(-1, -1));
         TextView empty = text(context, "Ask about a scene", 16, colors.dim);
@@ -112,14 +107,15 @@ final class EyesOnChatView extends LinearLayout {
         transcript.setEmptyView(empty);
         transcript.setAdapter(adapter);
         addView(transcriptPanel, new LayoutParams(-1, 0, 1));
+        addView(line(context, colors.rule), new LayoutParams(-1, dp(context, 1)));
 
         LinearLayout composer = new LinearLayout(context);
         composer.setOrientation(VERTICAL);
-        composer.setPadding(dp(context, 12), dp(context, 5), dp(context, 12), dp(context, 8));
+        composer.setPadding(dp(context, 16), dp(context, 10), dp(context, 16), dp(context, 8));
         composer.setBackgroundColor(colors.background);
         quoteBar = new LinearLayout(context);
         quoteBar.setGravity(Gravity.CENTER_VERTICAL);
-        quoteBar.setBackground(shape(context, colors.sent, 12));
+        quoteBar.setBackground(outlined(context, colors.field, 10));
         quoteBar.setPadding(dp(context, 11), dp(context, 4), dp(context, 4), dp(context, 4));
         quote = text(context, "", 13, colors.fg);
         quote.setMaxLines(2);
@@ -134,7 +130,7 @@ final class EyesOnChatView extends LinearLayout {
         quoteParams.bottomMargin = dp(context, 6);
         composer.addView(quoteBar, quoteParams);
 
-        notice = text(context, "", 13, colors.error);
+        notice = text(context, "", 13, colors.fg);
         notice.setVisibility(GONE);
         composer.addView(notice, new LayoutParams(-1, -2));
 
@@ -151,7 +147,7 @@ final class EyesOnChatView extends LinearLayout {
         question.setImeOptions(EditorInfo.IME_ACTION_SEND);
         question.setFilters(new InputFilter[]{new InputFilter.LengthFilter(1600)});
         question.setPadding(dp(context, 14), dp(context, 11), dp(context, 14), dp(context, 11));
-        question.setBackground(shape(context, colors.field, 20));
+        question.setBackground(outlined(context, colors.field, 12));
         question.setOnEditorActionListener((view, action, event) -> {
             if (action != EditorInfo.IME_ACTION_SEND) return false;
             submit();
@@ -175,7 +171,7 @@ final class EyesOnChatView extends LinearLayout {
             entry.id = turn.id();
             entry.answer = turn.answer();
             entry.error = turn.error();
-            entry.searchKey = turn.searchKey();
+            entry.evidence = List.copyOf(turn.evidence());
             entry.pending = false;
             loaded.put(entry.id, entry);
             entries.add(entry);
@@ -213,7 +209,8 @@ final class EyesOnChatView extends LinearLayout {
         entry.id = id;
         entry.answer = answer;
         entry.error = error;
-        entry.searchKey = trace == null ? null : trace.searchKey();
+        entry.evidence = trace == null ? List.of()
+                : trace.frames().stream().map(EyesOnEvidenceLabel::from).collect(Collectors.toList());
         entry.unsavedTrace = id <= 0 ? trace : null;
         entry.pending = false;
         busy = false;
@@ -270,7 +267,11 @@ final class EyesOnChatView extends LinearLayout {
 
     private final class BubbleRow extends LinearLayout {
         private final TextView sentText;
+        private final LinearLayout answerBubble;
         private final TextView answerText;
+        private final View evidenceRule;
+        private final LinearLayout evidenceFooter;
+        private final TextView evidenceSummary;
         private Entry entry;
 
         BubbleRow() {
@@ -278,24 +279,60 @@ final class EyesOnChatView extends LinearLayout {
             Context context = getContext();
             setOrientation(VERTICAL);
             setPadding(0, dp(context, 6), 0, dp(context, 5));
-            sentText = text(context, "", 16, colors.fg);
-            configureBubble(sentText, colors.sent);
+
+            LinearLayout sentBubble = new LinearLayout(context);
+            sentBubble.setOrientation(VERTICAL);
+            sentBubble.setBackground(shape(context, colors.sent, 15));
+            sentBubble.setPadding(dp(context, 13), dp(context, 10), dp(context, 13), dp(context, 10));
+            sentBubble.addView(speaker(context, "YOU", colors.accentText), new LayoutParams(-1, -2));
+            sentText = text(context, "", 15, colors.accentText);
+            sentText.setLineSpacing(dp(context, 2), 1);
+            sentBubble.addView(sentText, new LayoutParams(-1, -2));
             LayoutParams outgoing = new LayoutParams(-2, -2);
             outgoing.gravity = Gravity.END;
-            outgoing.leftMargin = dp(context, 38);
-            addView(sentText, outgoing);
+            outgoing.leftMargin = dp(context, 46);
+            addView(sentBubble, outgoing);
 
-            answerText = text(context, "", 16, colors.fg);
-            configureBubble(answerText, colors.surface);
+            answerBubble = new LinearLayout(context);
+            answerBubble.setOrientation(VERTICAL);
+            answerBubble.setBackground(outlined(context, colors.surface, 15));
+            answerBubble.setPadding(dp(context, 13), dp(context, 10), dp(context, 13), dp(context, 7));
             LayoutParams incoming = new LayoutParams(-2, -2);
             incoming.gravity = Gravity.START;
-            incoming.topMargin = dp(context, 6);
-            incoming.rightMargin = dp(context, 38);
-            addView(answerText, incoming);
-            answerText.setOnClickListener(view -> {
-                if (entry.hasDetails()) onDetails.accept(entry);
-            });
+            incoming.topMargin = dp(context, 8);
+            incoming.rightMargin = dp(context, 20);
+            addView(answerBubble, incoming);
+            answerBubble.addView(speaker(context, "EYESON", colors.dim), new LayoutParams(-1, -2));
+
+            answerText = text(context, "", 16, colors.fg);
+            answerText.setLineSpacing(dp(context, 2), 1);
+            answerBubble.addView(answerText, new LayoutParams(-1, -2));
+            answerText.setOnClickListener(view -> openEvidence());
             answerText.setOnTouchListener(new SwipeReply());
+
+            evidenceRule = line(context, colors.rule);
+            LayoutParams ruleParams = new LayoutParams(-1, dp(context, 1));
+            ruleParams.topMargin = dp(context, 9);
+            answerBubble.addView(evidenceRule, ruleParams);
+
+            evidenceFooter = new LinearLayout(context);
+            evidenceFooter.setGravity(Gravity.CENTER_VERTICAL);
+            evidenceFooter.setMinimumHeight(dp(context, 44));
+            evidenceFooter.setFocusable(true);
+            evidenceFooter.setBackground(ripple(context, colors.surface, 8, false));
+            answerBubble.addView(evidenceFooter, new LayoutParams(-1, -2));
+            evidenceFooter.setOnClickListener(view -> openEvidence());
+            TextView evidenceLabel = speaker(context, "Evidence", colors.fg);
+            evidenceLabel.setPadding(0, 0, dp(context, 7), 0);
+            evidenceFooter.addView(evidenceLabel, new LayoutParams(-2, -2));
+            evidenceSummary = text(context, "", 12, colors.dim);
+            evidenceSummary.setSingleLine(true);
+            evidenceSummary.setEllipsize(TextUtils.TruncateAt.END);
+            evidenceFooter.addView(evidenceSummary, new LayoutParams(0, -2, 1));
+            TextView chevron = text(context, "›", 25, colors.fg);
+            chevron.setGravity(Gravity.CENTER);
+            chevron.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            evidenceFooter.addView(chevron, new LayoutParams(dp(context, 24), dp(context, 32)));
             answerText.setAccessibilityDelegate(new View.AccessibilityDelegate() {
                 @Override public void onInitializeAccessibilityNodeInfo(View view, AccessibilityNodeInfo info) {
                     super.onInitializeAccessibilityNodeInfo(view, info);
@@ -314,16 +351,13 @@ final class EyesOnChatView extends LinearLayout {
             });
         }
 
-        private void configureBubble(TextView view, int color) {
-            Context context = getContext();
-            view.setPadding(dp(context, 13), dp(context, 9), dp(context, 13), dp(context, 9));
-            view.setBackground(shape(context, color, 16));
-            view.setLineSpacing(dp(context, 2), 1);
+        private void openEvidence() {
+            if (entry != null && entry.hasDetails()) onDetails.accept(entry);
         }
 
         void bind(Entry entry) {
-            answerText.animate().cancel();
-            answerText.setTranslationX(0);
+            answerBubble.animate().cancel();
+            answerBubble.setTranslationX(0);
             this.entry = entry;
             sentText.setText(entry.replyTo == null ? entry.question : "↳ "
                     + TextUtils.ellipsize(entry.replyTo.answer.replace('\n', ' '), sentText.getPaint(),
@@ -332,18 +366,35 @@ final class EyesOnChatView extends LinearLayout {
         }
 
         void bindAnswer(Entry entry) {
-            answerText.setTextColor(entry.error != null ? colors.error
-                    : entry.answer.isEmpty() ? colors.dim : colors.fg);
+            answerText.setTextColor(entry.answer.isEmpty() && entry.error == null ? colors.dim : colors.fg);
             answerText.setText(entry.error != null ? entry.error
                     : entry.answer.isEmpty() && entry.pending ? entry.status : entry.answer);
             answerText.setClickable(entry.hasDetails());
             answerText.setFocusable(entry.canReply());
+            int evidenceVisibility = entry.hasDetails() ? VISIBLE : GONE;
+            evidenceRule.setVisibility(evidenceVisibility);
+            evidenceFooter.setVisibility(evidenceVisibility);
+            answerBubble.setMinimumWidth(entry.hasDetails() ? dp(getContext(), 298) : 0);
+            if (entry.hasDetails()) {
+                boolean compact = entry.evidence.size() > 1;
+                List<String> summaries = entry.evidence.stream().map(label -> label.summary(compact)).collect(Collectors.toList());
+                String summary = String.join(" · ", summaries);
+                evidenceSummary.setText(summary);
+                evidenceFooter.setContentDescription("Open evidence, " + summary);
+            }
+        }
+
+        private TextView speaker(Context context, String label, int color) {
+            TextView view = text(context, label, 11, color);
+            view.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+            view.setLetterSpacing(.045f);
+            return view;
         }
 
         private final class SwipeReply implements View.OnTouchListener {
             private final int slop = ViewConfiguration.get(getContext()).getScaledTouchSlop();
             private float downX, downY;
-            private boolean sliding;
+            private boolean trackingTap, sliding;
 
             @Override public boolean onTouch(View view, MotionEvent event) {
                 switch (event.getActionMasked()) {
@@ -351,7 +402,8 @@ final class EyesOnChatView extends LinearLayout {
                         downX = event.getRawX();
                         downY = event.getRawY();
                         sliding = false;
-                        break;
+                        trackingTap = entry.canReply();
+                        return trackingTap;
                     case MotionEvent.ACTION_MOVE:
                         float dx = event.getRawX() - downX;
                         float dy = event.getRawY() - downY;
@@ -364,19 +416,29 @@ final class EyesOnChatView extends LinearLayout {
                         }
                         if (sliding) {
                             float limit = dp(getContext(), 58);
-                            view.setTranslationX(Math.max(-limit, Math.min(limit, dx * .62f)));
+                            answerBubble.setTranslationX(Math.max(-limit, Math.min(limit, dx * .62f)));
                             return true;
                         }
                         break;
                     case MotionEvent.ACTION_UP:
                     case MotionEvent.ACTION_CANCEL:
+                        boolean tracked = trackingTap;
+                        trackingTap = false;
                         if (sliding) {
                             sliding = false;
-                            view.animate().translationX(0).setDuration(130).start();
+                            answerBubble.animate().translationX(0).setDuration(130).start();
                             view.getParent().requestDisallowInterceptTouchEvent(false);
                             if (event.getActionMasked() == MotionEvent.ACTION_UP
                                     && Math.abs(event.getRawX() - downX) >= dp(getContext(), 53)) {
                                 setReply(entry);
+                            }
+                            return true;
+                        }
+                        if (tracked) {
+                            if (event.getActionMasked() == MotionEvent.ACTION_UP && entry.hasDetails()
+                                    && Math.abs(event.getRawX() - downX) <= slop
+                                    && Math.abs(event.getRawY() - downY) <= slop) {
+                                view.performClick();
                             }
                             return true;
                         }
@@ -400,6 +462,24 @@ final class EyesOnChatView extends LinearLayout {
         return background;
     }
 
+    static GradientDrawable outlined(Context context, int color, int radius) {
+        GradientDrawable background = shape(context, color, radius);
+        background.setStroke(dp(context, 1), Color.BLACK);
+        return background;
+    }
+
+    static View line(Context context, int color) {
+        View view = new View(context);
+        view.setBackgroundColor(color);
+        return view;
+    }
+
+    private static RippleDrawable ripple(Context context, int color, int radius, boolean border) {
+        GradientDrawable background = border ? outlined(context, color, radius) : shape(context, color, radius);
+        int pressed = color == Color.WHITE ? 0x1a000000 : 0x33ffffff;
+        return new RippleDrawable(ColorStateList.valueOf(pressed), background, null);
+    }
+
     static TextView text(Context context, CharSequence value, int size, int color) {
         TextView view = new TextView(context);
         view.setText(value);
@@ -413,11 +493,13 @@ final class EyesOnChatView extends LinearLayout {
         view.setText(label);
         view.setAllCaps(false);
         view.setTextColor(new ColorStateList(new int[][]{new int[]{-android.R.attr.state_enabled}, new int[0]},
-                new int[]{0xff77867f, textColor}));
+                new int[]{0xff909090, textColor}));
         view.setMinWidth(0);
         view.setMinimumWidth(0);
+        view.setStateListAnimator(null);
+        view.setElevation(0);
         view.setPadding(dp(context, 9), 0, dp(context, 9), 0);
-        view.setBackground(shape(context, background, 15));
+        view.setBackground(ripple(context, background, 11, background == Color.WHITE));
         return view;
     }
 }

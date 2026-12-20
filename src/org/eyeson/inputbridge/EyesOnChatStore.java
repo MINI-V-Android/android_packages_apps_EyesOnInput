@@ -11,7 +11,8 @@ import java.util.List;
 
 /** Stores the completed transcript and copies of the exact evidence sent with each answer. */
 final class EyesOnChatStore extends SQLiteOpenHelper {
-    record Turn(long id, long replyTo, String question, String answer, String error, String searchKey) {}
+    record Turn(long id, long replyTo, String question, String answer, String error,
+            List<EyesOnEvidenceLabel> evidence) {}
 
     private static EyesOnChatStore instance;
 
@@ -50,10 +51,24 @@ final class EyesOnChatStore extends SQLiteOpenHelper {
 
     List<Turn> turns() {
         List<Turn> history = new ArrayList<>();
-        try (Cursor rows = getReadableDatabase().rawQuery(
-                "SELECT id, reply_to, question, answer, error, search_key FROM turn ORDER BY id", null)) {
-            while (rows.moveToNext()) history.add(new Turn(rows.getLong(0), rows.getLong(1), rows.getString(2),
-                    rows.getString(3), rows.getString(4), rows.getString(5)));
+        try (Cursor rows = getReadableDatabase().rawQuery("""
+                SELECT t.id, t.reply_to, t.question, t.answer, t.error,
+                       f.stream_id, f.frame_id, f.episode, f.episode_json
+                FROM turn t LEFT JOIN frame f ON f.turn_id = t.id
+                ORDER BY t.id, f.position
+                """, null)) {
+            Turn current = null;
+            while (rows.moveToNext()) {
+                if (current == null || current.id() != rows.getLong(0)) {
+                    current = new Turn(rows.getLong(0), rows.getLong(1), rows.getString(2),
+                            rows.getString(3), rows.getString(4), new ArrayList<>(2));
+                    history.add(current);
+                }
+                if (!rows.isNull(5)) {
+                    current.evidence().add(EyesOnEvidenceLabel.from(rows.getString(5), rows.getLong(6),
+                            rows.getString(7), rows.getString(8)));
+                }
+            }
         }
         return history;
     }

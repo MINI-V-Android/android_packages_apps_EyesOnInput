@@ -35,7 +35,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.eyeson.inputbridge.EyesOnChatView.button;
 import static org.eyeson.inputbridge.EyesOnChatView.dp;
-import static org.eyeson.inputbridge.EyesOnChatView.shape;
+import static org.eyeson.inputbridge.EyesOnChatView.line;
+import static org.eyeson.inputbridge.EyesOnChatView.outlined;
 import static org.eyeson.inputbridge.EyesOnChatView.text;
 
 public final class PreviewActivity extends Activity {
@@ -56,7 +57,7 @@ public final class PreviewActivity extends Activity {
     @Override
     public void onCreate(Bundle savedState) {
         super.onCreate(savedState);
-        colors = new EyesOnChatView.Palette(this);
+        colors = new EyesOnChatView.Palette();
         chatStore = EyesOnChatStore.get(this);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
 
@@ -72,13 +73,14 @@ public final class PreviewActivity extends Activity {
 
         LinearLayout heading = new LinearLayout(this);
         heading.setGravity(Gravity.CENTER_VERTICAL);
-        heading.setPadding(dp(this, 17), dp(this, 4), dp(this, 12), dp(this, 4));
-        TextView title = text(this, "EyesOn", 24, colors.fg);
-        title.setTypeface(Typeface.DEFAULT, Typeface.BOLD);
+        heading.setPadding(dp(this, 17), dp(this, 9), dp(this, 16), dp(this, 9));
+        TextView title = text(this, "EyesOn", 31, colors.fg);
+        title.setTypeface(Typeface.create(Typeface.DEFAULT, 800, false));
         heading.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         Button camera = button(this, "Camera", colors.surface, colors.fg);
         heading.addView(camera, new LinearLayout.LayoutParams(dp(this, 108), dp(this, 48)));
         column.addView(heading, new LinearLayout.LayoutParams(-1, -2));
+        column.addView(line(this, colors.rule), new LinearLayout.LayoutParams(-1, dp(this, 1)));
 
         LinearLayout panel = cameraPanel();
         panel.setVisibility(View.GONE);
@@ -98,7 +100,7 @@ public final class PreviewActivity extends Activity {
             if (bars != null) {
                 int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
                         | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                bars.setSystemBarsAppearance(colors.dark ? 0 : mask, mask);
+                bars.setSystemBarsAppearance(mask, mask);
             }
         });
         column.requestFocus();
@@ -134,13 +136,13 @@ public final class PreviewActivity extends Activity {
         address.setTextColor(colors.fg);
         address.setHintTextColor(colors.dim);
         address.setPadding(dp(this, 11), 0, dp(this, 11), 0);
-        address.setBackground(shape(this, colors.field, 10));
+        address.setBackground(outlined(this, colors.field, 10));
         address.setText(getPreferences(MODE_PRIVATE).getString("address", ""));
         panel.addView(address, new LinearLayout.LayoutParams(-1, dp(this, 43)));
 
         LinearLayout controls = new LinearLayout(this);
         controls.setGravity(Gravity.CENTER_VERTICAL);
-        Button connect = button(this, "Connect", colors.sent, colors.fg);
+        Button connect = button(this, "Connect", colors.accent, colors.accentText);
         connect.setOnClickListener(view -> connect());
         controls.addView(connect, new LinearLayout.LayoutParams(-2, dp(this, 45)));
         Button stop = button(this, "Stop", colors.field, colors.fg);
@@ -157,7 +159,7 @@ public final class PreviewActivity extends Activity {
         preview = new ImageView(this);
         preview.setScaleType(ImageView.ScaleType.FIT_CENTER);
         preview.setContentDescription("Latest camera frame");
-        preview.setBackground(shape(this, colors.field, 10));
+        preview.setBackgroundColor(colors.accent);
         panel.addView(preview, new LinearLayout.LayoutParams(-1, dp(this, 132)));
         return panel;
     }

@@ -3,7 +3,7 @@
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.INTERNET" />
     <application android:label="EyesOn Input" android:allowBackup="false"
-        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:theme="@style/EyesOnTheme"
         android:usesCleartextTraffic="true">
         <activity android:name=".PreviewActivity" android:exported="true">
             <intent-filter>
