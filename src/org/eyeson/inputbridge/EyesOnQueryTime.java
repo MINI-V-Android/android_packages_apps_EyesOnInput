@@ -17,13 +17,17 @@ final class EyesOnQueryTime {
             "\\b(?:compar\\w*|differ\\w*|chang\\w*|versus|vs|both|between|still|before and after"
             + "|first and last|two (?:frames|images|views|observations))\\b|비교|달라졌|바뀌었|전후|둘 다|두 장",
             Pattern.CASE_INSENSITIVE);
+    private static final Pattern SAVED_OBSERVATION_TIME = Pattern.compile(
+            "^\\s*(?:when|what (?:time|date|day)|on what day|how long ago)\\s+did\\s+"
+            + "(?:you|i|the camera)\\s+(?:last\\s+)?(?:see|spot|notice|capture|record)\\b",
+            Pattern.CASE_INSENSITIVE);
     private static final String OBJECT_OR_VIEW =
             "cup|bottle|(?:cell |mobile )?phone|person|observation|image|frame|view|scene|time";
     private static final Pattern EARLIEST = Pattern.compile(
             "\\b(?:earliest|at the beginning|first (?:saw|seen|" + OBJECT_OR_VIEW + "))\\b|처음|최초|가장 오래",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern LATEST = Pattern.compile(
-            "\\b(?:latest|most recent|last (?:seen|saw|" + OBJECT_OR_VIEW + "))\\b|가장 최근|마지막|최신",
+            "\\b(?:latest|most recent|last (?:seen|saw|see|spot|notice|capture|record|" + OBJECT_OR_VIEW + "))\\b|가장 최근|마지막|최신",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern PREVIOUS = Pattern.compile(
             "\\b(?:previous (?:" + OBJECT_OR_VIEW + ")|second[- ]most[- ]recent)\\b|두 번째로 최근",
@@ -61,7 +65,14 @@ final class EyesOnQueryTime {
     }
 
     static String todayComparisonClass(String question) {
-        if (!todayEndpoints(question)) return null;
+        return todayEndpoints(question) ? singleMentionedClass(question) : null;
+    }
+
+    static String savedObservationTimeClass(String question) {
+        return SAVED_OBSERVATION_TIME.matcher(question).find() ? singleMentionedClass(question) : null;
+    }
+
+    private static String singleMentionedClass(String question) {
         String subject = null;
         for (Map.Entry<String, Pattern> entry : OBJECT_NAMES.entrySet()) {
             if (!entry.getValue().matcher(question).find()) continue;
@@ -80,7 +91,8 @@ final class EyesOnQueryTime {
         if (earliest) return "earliest";
         if (latest) return "latest";
         if (previous) return "previous";
-        return ageSeconds > 0 || todayOnly(question) || PAST.matcher(question).find() ? "best" : null;
+        return ageSeconds > 0 || todayOnly(question) || PAST.matcher(question).find()
+                || SAVED_OBSERVATION_TIME.matcher(question).find() ? "best" : null;
     }
 
     static long ageSeconds(String question) {

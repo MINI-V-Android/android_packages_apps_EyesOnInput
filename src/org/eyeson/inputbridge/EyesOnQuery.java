@@ -67,6 +67,8 @@ final class EyesOnQuery {
             If a camera frame is needed, output: true|object|first_frame|second_frame|age_seconds
             Questions about the assistant's own name or identity, greetings and general knowledge use false.
             Use true for a concrete scene or object in the live camera view or camera history.
+            Use a saved frame for questions asking when the camera saw a scene or object.
+            Asking only for the date or time still needs the saved observation.
             Object: person, bottle, cup, cell_phone, or - for another object or the whole scene.
             Frames: current for live, best for past with no order, latest for newest saved,
             earliest for oldest saved, previous for one before latest.
@@ -80,6 +82,8 @@ final class EyesOnQuery {
             Key: true|cell_phone|earliest|latest|0
             Q: "What did the bottle from the last five minutes look like?"
             Key: true|bottle|best|-|300
+            Q: "When did you see the last phone?"
+            Key: true|cell_phone|latest|-|0
             Q: "What name is written on this cup?"
             Key: true|cup|current|-|0
             Q: "What is the capital of France?"
@@ -295,8 +299,12 @@ final class EyesOnQuery {
     }
 
     static void applyQuestionConstraints(String question, JSONObject key) throws JSONException, IOException {
-        if (!key.getBoolean("needs_frame")) return;
         long age = EyesOnQueryTime.ageSeconds(question);
+        String route = EyesOnQueryTime.savedRoute(question, age);
+        // A direct question about a known camera observation needs its stored timestamp.
+        String observedClass = route == null ? null : EyesOnQueryTime.savedObservationTimeClass(question);
+        if (observedClass != null) key.put("class", observedClass).put("needs_frame", true);
+        if (!key.getBoolean("needs_frame")) return;
         if (age > MAX_AGE_SECONDS) throw new IOException("Invalid query time window");
         key.put("max_age_s", age);
         if (EyesOnQueryTime.todayOnly(question)) key.put("day", "today");
@@ -304,7 +312,6 @@ final class EyesOnQuery {
             key.put("frames", new JSONArray().put("earliest").put("latest"));
             return;
         }
-        String route = EyesOnQueryTime.savedRoute(question, age);
         if (route == null && useOnlyLatest(question, key.getJSONArray("frames"))) route = "latest";
         if (route != null) key.put("frames", new JSONArray().put(route));
     }
