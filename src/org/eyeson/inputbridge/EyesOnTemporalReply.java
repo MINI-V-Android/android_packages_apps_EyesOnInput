@@ -29,6 +29,7 @@ final class EyesOnTemporalReply implements Consumer<String> {
     private final String question;
     private final List<String> labels;
     private final boolean korean;
+    private final boolean timeRequested;
     private final Consumer<String> output;
     private final List<Pattern> labelPatterns;
     private final boolean[] labelsSpoken = new boolean[2];
@@ -39,10 +40,12 @@ final class EyesOnTemporalReply implements Consumer<String> {
     private boolean answerStarted;
     private int namedScene = -1;
 
-    EyesOnTemporalReply(String question, List<String> labels, boolean korean, Consumer<String> output) {
+    EyesOnTemporalReply(String question, List<String> labels, boolean korean, boolean timeRequested,
+            Consumer<String> output) {
         this.question = question.trim();
         this.labels = labels;
         this.korean = korean;
+        this.timeRequested = timeRequested;
         this.output = output;
         this.labelPatterns = labels.stream().map(label -> Pattern.compile(
                 "(?<![\\p{L}\\p{N}])" + Pattern.quote(label) + (korean ? "" : "(?![\\p{L}\\p{N}])"),
@@ -75,7 +78,7 @@ final class EyesOnTemporalReply implements Consumer<String> {
     void finish() {
         if (pending.length() != 0 && !pending.toString().trim().equals(question)) emit(pending.toString(), '\n');
         pending.setLength(0);
-        if (answerStarted && (!labelsSpoken[0] || !labelsSpoken[1])) {
+        if (timeRequested && answerStarted && (!labelsSpoken[0] || !labelsSpoken[1])) {
             String when = labels.get(1).equals("now") ? " is visible " : " was visible ";
             output.accept(korean ? "\n비교한 시점은 " + labels.get(0) + "과 " + labels.get(1) + "이에요."
                     : "\nI compared what was visible " + labels.get(0) + " with what" + when + labels.get(1) + ".");

@@ -42,39 +42,54 @@ import java.util.regex.Pattern;
 final class EyesOnQuery {
     private static final String TAG = "EyesOnQuery";
     private static final int MAX_JPEG = 1024 * 1024;
+    private static final int MAX_VLM_QUESTION = 2048;
     private static final String ROUTE = "current|best|latest|earliest|previous";
     private static final long MAX_AGE_SECONDS = 365L * 24 * 60 * 60;
     private static final Pattern SEARCH_KEY = Pattern.compile(
-            "(person|bottle|cup|cell_phone|-)\\h*\\|\\h*(" + ROUTE
-            + ")\\h*\\|\\h*(" + ROUTE + "|-)\\h*\\|\\h*([0-9]{1,8})");
+            "(true|false)\\h*\\|\\h*(person|bottle|cup|cell_phone|-)\\h*\\|\\h*(" + ROUTE
+            + "|-)\\h*\\|\\h*(" + ROUTE + "|-)\\h*\\|\\h*([0-9]{1,8})");
     private static final Pattern LATEST_DESCRIPTION = Pattern.compile(
             "\\b(?:what did|describe|what colo[u]r was)\\s+(?:the\\s+)?(?:most recent|last)\\b",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern ADDITIONAL_VIEW = Pattern.compile(
             "\\b(?:compar\\w*|differ\\w*|chang\\w*|both|between|versus|vs|still|than|first"
             + "|earliest|previous|second|now|currently|before and after)\\b", Pattern.CASE_INSENSITIVE);
+    private static final Pattern OBSERVATION_TIME_QUESTION = Pattern.compile(
+            "(?:^|[.!?]\\s+|\\b(?:tell me|do you remember|and)\\s+)when\\s+"
+            + "(?:did|was|were|have|had|is|do|you|i|it|that|the)\\b"
+            + "|\\b(?:what time|what date|which date|on what day|what day|which day|how long ago)\\b"
+            + "|(?:언제|몇\\s*(?:시|분\\s*전|일\\s*전|월\\s*며칠)|며칠\\s*전|"
+            + "(?:시각|날짜|시간대)(?:이|가|을|를|은|는)?\\s*(?:뭐|어떻게|알려|말해|비교))",
+            Pattern.CASE_INSENSITIVE);
     private static final String INTENT_PROMPT = """
-            Convert a wearable-camera question to one search key. Do not answer the question.
-            Output exactly one line: object|first_frame|second_frame|age_seconds
-            Object: person, bottle, cup, cell_phone, or - for the whole scene or another object.
-            Frame: current for the live view; best for a saved observation with no requested order;
-            latest for the newest saved observation, earliest for the oldest, previous for the one before latest.
-            Did you see, have you seen, and earlier ask about saved observations unless they specify right now.
-            Use one frame unless the question explicitly asks about a change, comparison, or two views.
-            A description or attribute of a single observation uses - in the second slot.
-            "Most recent", "last seen", and "earlier" together still describe one saved observation: latest.
-            A two-view comparison uses two different frames, earlier one first.
-            Use age_seconds only for an explicit time window; otherwise output 0.
-            Q: What is the person wearing right now?
-            Key: person|current|-|0
-            Q: Did you see a cup? If you saw it, describe it.
-            Key: cup|best|-|0
-            Q: What did the most recent cup seen earlier look like?
-            Key: cup|latest|-|0
-            Q: Compare the first phone I saw with the most recent phone.
-            Key: cell_phone|earliest|latest|0
-            Q: What did the bottle I saw in the last five minutes look like?
-            Key: bottle|best|-|300
+            Decide if answering the final quoted question needs a camera frame.
+            If no camera frame is needed, output one word: false
+            If a camera frame is needed, output: true|object|first_frame|second_frame|age_seconds
+            Questions about the assistant's own name or identity, greetings and general knowledge use false.
+            Use true for a concrete scene or object in the live camera view or camera history.
+            Object: person, bottle, cup, cell_phone, or - for another object or the whole scene.
+            Frames: current for live, best for past with no order, latest for newest saved,
+            earliest for oldest saved, previous for one before latest.
+            Past-tense questions such as "did you see" use a saved frame. The second frame is -
+            unless asked for two views or a comparison. Age is 0 unless there is an explicit time window.
+            Q: "What is the person wearing right now?"
+            Key: true|person|current|-|0
+            Q: "Did you see a cup?"
+            Key: true|cup|best|-|0
+            Q: "Compare the first phone you saw with the last phone you saw."
+            Key: true|cell_phone|earliest|latest|0
+            Q: "What did the bottle from the last five minutes look like?"
+            Key: true|bottle|best|-|300
+            Q: "What name is written on this cup?"
+            Key: true|cup|current|-|0
+            Q: "What is the capital of France?"
+            Key: false
+            Q: "너 이름이 뭐야?"
+            Key: false
+            Q: "What is your name?"
+            Key: false
+            Q: "What's your name?"
+            Key: false
             """;
 
     private final File episodes;
@@ -83,23 +98,29 @@ final class EyesOnQuery {
         episodes = new File(files, "episodes");
     }
 
-    private static final class Evidence {
+    record ReplyContext(String question, String answer) {}
+
+    record Trace(String requestId, String searchKey, List<Evidence> frames) {}
+
+    static final class Evidence {
         final String streamId;
         final long frameId;
         final long time;
         final boolean knownTime;
         final byte[] jpeg;
         final String episode;
+        final String episodeMetadata;
         final double confidence;
 
         Evidence(String streamId, long frameId, long time, boolean knownTime, byte[] jpeg,
-                String episode, double confidence) {
+                String episode, String episodeMetadata, double confidence) {
             this.streamId = streamId;
             this.frameId = frameId;
             this.time = time;
             this.knownTime = knownTime;
             this.jpeg = jpeg;
             this.episode = episode;
+            this.episodeMetadata = episodeMetadata;
             this.confidence = confidence;
         }
 
@@ -108,7 +129,7 @@ final class EyesOnQuery {
         }
     }
 
-    void answer(String question, HttpJpegSource.Frame current, boolean currentOnly,
+    Trace answer(String question, HttpJpegSource.Frame current, ReplyContext replyTo,
             Consumer<String> onStatus, Consumer<String> onToken)
             throws IOException, InterruptedException, RemoteException, JSONException {
         IBinder binder = ServiceManager.checkService("miniv_ai");
@@ -116,7 +137,7 @@ final class EyesOnQuery {
         IMINIVAIService service = IMINIVAIService.Stub.asInterface(binder);
         String request = UUID.randomUUID().toString().replace("-", "");
         try {
-            answer(service, request, question, current, currentOnly, onStatus, onToken);
+            return answer(service, request, question, current, replyTo, onStatus, onToken);
         } catch (IOException | InterruptedException | RemoteException | JSONException | IllegalArgumentException
                 | SecurityException error) {
             Log.w(TAG, "query=" + request + " status=" + error.getClass().getSimpleName());
@@ -124,16 +145,24 @@ final class EyesOnQuery {
         }
     }
 
-    private void answer(IMINIVAIService service, String request, String question,
-            HttpJpegSource.Frame current, boolean currentOnly,
+    private Trace answer(IMINIVAIService service, String request, String question,
+            HttpJpegSource.Frame current, ReplyContext replyTo,
             Consumer<String> onStatus, Consumer<String> onToken)
             throws IOException, InterruptedException, RemoteException, JSONException {
         long started = SystemClock.elapsedRealtime();
         long now = System.currentTimeMillis();
-        onStatus.accept(currentOnly ? "Selecting current frame…" : "Finding evidence…");
-        JSONObject intent = currentOnly ? parseSearchKey("-|current|-|0")
+        onStatus.accept(replyTo != null ? "Selecting current frame…" : "Finding evidence…");
+        JSONObject intent = replyTo != null ? parseSearchKey("true|-|current|-|0")
                 : resolveIntent(service, question, request);
         Log.i(TAG, "query=" + request + " event=search_key key=" + intent);
+        if (!intent.getBoolean("needs_frame")) {
+            onStatus.accept("Generating answer…");
+            requestText(service, question, 128, "Text inference", onToken);
+            Log.i(TAG, "query=" + request + " status=ok route=text_only elapsed_ms="
+                    + (SystemClock.elapsedRealtime() - started));
+            return new Trace(request, intent.toString(), List.of());
+        }
+
         List<Evidence> selected = select(intent, current, now);
         Log.i(TAG, "query=" + request + " event=evidence_selected images=" + selected.size()
                 + " elapsed_ms=" + (SystemClock.elapsedRealtime() - started));
@@ -156,12 +185,13 @@ final class EyesOnQuery {
             onStatus.accept("Reading " + selected.size() + " frame(s)…");
             TimeContext time = withFrameTimes(question, selected, now);
             EyesOnTemporalReply reply = selected.size() == 2
-                    ? new EyesOnTemporalReply(question, time.labels(), time.korean(), onToken) : null;
-            stream(service, request, time.prompt(), images, reply == null ? onToken : reply);
+                    ? new EyesOnTemporalReply(question, time.labels(), time.korean(), time.requested(), onToken) : null;
+            stream(service, request, withReplyContext(time.prompt(), replyTo), images,
+                    reply == null ? onToken : reply);
             if (reply != null) reply.finish();
-            onStatus.accept("Evidence: " + evidenceLabel(selected));
             Log.i(TAG, "query=" + request + " status=ok elapsed_ms="
                     + (SystemClock.elapsedRealtime() - started));
+            return new Trace(request, intent.toString(), List.copyOf(selected));
         } finally {
             for (EyesOnImage image : images) if (image != null) image.jpeg.close();
         }
@@ -172,7 +202,7 @@ final class EyesOnQuery {
         long start = SystemClock.elapsedRealtime();
         String subject = EyesOnQueryTime.todayComparisonClass(question);
         if (subject != null) {
-            JSONObject key = parseSearchKey(subject + "|earliest|latest|0");
+            JSONObject key = parseSearchKey("true|" + subject + "|earliest|latest|0");
             applyQuestionConstraints(question, key);
             Log.i(TAG, "query=" + request + " event=intent_ready source=question_constraints elapsed_ms="
                     + (SystemClock.elapsedRealtime() - start));
@@ -186,7 +216,8 @@ final class EyesOnQuery {
         } catch (IOException invalid) {
             Log.w(TAG, "query=" + request + " event=intent_retry reason=invalid_search_key");
             key = parseSearchKey(requestIntent(service,
-                    "Output four pipe-separated fields with no JSON or prose.\n" + prompt));
+                    "Output false for text-only questions or five pipe-separated fields for "
+                    + "camera questions. Use no JSON or prose.\n" + prompt));
         }
         String candidate = key.toString();
         applyQuestionConstraints(question, key);
@@ -201,52 +232,70 @@ final class EyesOnQuery {
 
     private static String requestIntent(IMINIVAIService service, String prompt)
             throws RemoteException, IOException, InterruptedException {
+        StringBuffer reply = new StringBuffer();
+        requestText(service, prompt, 48, "Search key inference", reply::append);
+        return reply.toString();
+    }
+
+    private static void requestText(IMINIVAIService service, String prompt, int maxTokens,
+            String operation, Consumer<String> onToken)
+            throws RemoteException, IOException, InterruptedException {
         int session = service.createSession();
         if (session < 0) throw new IOException("MINI-V text model unavailable");
         CountDownLatch done = new CountDownLatch(1);
-        StringBuffer reply = new StringBuffer();
+        String failureMessage = operation + " failed";
         String[] failure = {null};
 
         try {
-            int accepted = service.inferStream(session, prompt, 48,
+            int accepted = service.inferStream(session, prompt, maxTokens,
                     new ILLMStreamCallback.Stub() {
                         @Override
-                        public void onToken(int id, String token) { reply.append(token); }
+                        public void onToken(int id, String token) { onToken.accept(token); }
                         @Override
                         public void onComplete(int id) { done.countDown(); }
                         @Override
                         public void onError(int id, int code, String message) {
-                            failure[0] = "Intent inference failed";
+                            failure[0] = failureMessage;
                             done.countDown();
                         }
                     });
             if (accepted != 0 || !done.await(20, TimeUnit.SECONDS)) {
                 service.cancel(session);
-                throw new IOException("Intent inference unavailable or timed out");
+                throw new IOException(failureMessage + " (unavailable or timed out)");
             }
             if (failure[0] != null) throw new IOException(failure[0]);
-            return reply.toString();
         } finally {
             service.destroySession(session);
         }
     }
 
     static JSONObject parseSearchKey(String output) throws IOException, JSONException {
-        Matcher fields = SEARCH_KEY.matcher(output.trim().toLowerCase(Locale.ROOT));
+        String normalized = output.strip().toLowerCase(Locale.ROOT);
+        if (normalized.equals("false") || normalized.equals("false.")) normalized = "false|-|-|-|0";
+        Matcher fields = SEARCH_KEY.matcher(normalized);
         if (!fields.matches()) throw new IOException("Call 1 did not return a valid search key");
-        String object = fields.group(1);
-        String first = fields.group(2);
-        String second = fields.group(3);
-        long age = Long.parseLong(fields.group(4));
-        if (first.equals(second)) throw new IOException("Search key repeats the same frame route");
-        if (age > MAX_AGE_SECONDS) throw new IOException("Invalid query time window");
-        JSONArray frames = new JSONArray().put(first);
-        if (!second.equals("-")) frames.put(second);
+        boolean needsFrame = Boolean.parseBoolean(fields.group(1));
+        String object = fields.group(2);
+        String first = fields.group(3);
+        String second = fields.group(4);
+        long age = Long.parseLong(fields.group(5));
+        JSONArray frames = new JSONArray();
+        if (needsFrame) {
+            if (first.equals("-") || first.equals(second)) {
+                throw new IOException("Search key needs distinct frame routes");
+            }
+            if (age > MAX_AGE_SECONDS) throw new IOException("Invalid query time window");
+            frames.put(first);
+            if (!second.equals("-")) frames.put(second);
+        } else if (!object.equals("-") || !first.equals("-") || !second.equals("-") || age != 0) {
+            throw new IOException("Text-only search key contains a frame constraint");
+        }
         return new JSONObject().put("class", object.equals("-") ? JSONObject.NULL : object)
-                .put("frames", frames).put("max_age_s", age);
+                .put("frames", frames).put("max_age_s", age).put("needs_frame", needsFrame);
     }
 
     static void applyQuestionConstraints(String question, JSONObject key) throws JSONException, IOException {
+        if (!key.getBoolean("needs_frame")) return;
         long age = EyesOnQueryTime.ageSeconds(question);
         if (age > MAX_AGE_SECONDS) throw new IOException("Invalid query time window");
         key.put("max_age_s", age);
@@ -290,7 +339,7 @@ final class EyesOnQuery {
                         throw new IOException("No recent live frame");
                     }
                     next = new Evidence(current.streamId, current.frameId, current.receivedWallMs, true,
-                            current.jpeg, null, -1);
+                            current.jpeg, null, null, -1);
                     break;
                 case "best":
                 case "latest":
@@ -362,7 +411,8 @@ final class EyesOnQuery {
                         || jpeg[1] != (byte) 0xd8 || jpeg[jpeg.length - 2] != (byte) 0xff
                         || jpeg[jpeg.length - 1] != (byte) 0xd9) continue;
                 return new Evidence(image.stream(), image.frame(), image.time(), image.knownTime(), jpeg,
-                        image.file().getParentFile().getName(), image.confidence());
+                        image.file().getParentFile().getName(), episodeMetadata(image.file().getParentFile()),
+                        image.confidence());
             }
             throw new IOException("No saved frame matches this question");
         }
@@ -433,13 +483,27 @@ final class EyesOnQuery {
         }
     }
 
-    private record TimeContext(String prompt, List<String> labels, boolean korean) {}
+    private record TimeContext(String prompt, List<String> labels, boolean korean, boolean requested) {}
 
     private static TimeContext withFrameTimes(String question, List<Evidence> frames, long queryTime) {
-        ZoneId zone = ZoneId.systemDefault();
-        LocalDate queryDate = Instant.ofEpochMilli(queryTime).atZone(zone).toLocalDate();
         boolean korean = question.codePoints().anyMatch(cp -> Character.UnicodeScript.of(cp)
                 == Character.UnicodeScript.HANGUL);
+        boolean requested = OBSERVATION_TIME_QUESTION.matcher(question.strip()).find();
+        if (!requested) {
+            List<String> labels = new ArrayList<>(frames.size());
+            for (int index = 0; index < frames.size(); index++) {
+                boolean live = frames.get(index).episode == null;
+                labels.add(korean ? (live ? "지금" : index == 0 ? "전에" : "나중에")
+                        : (live ? "now" : index == 0 ? "earlier" : "later"));
+            }
+            return new TimeContext(question + "\nDescribe the evidence in the question's language. "
+                    + "Leave out observation dates and clock times. For a comparison, refer to the "
+                    + "earlier, later or current scene as needed, using the order of the attached scenes.",
+                    labels, korean, false);
+        }
+
+        ZoneId zone = ZoneId.systemDefault();
+        LocalDate queryDate = Instant.ofEpochMilli(queryTime).atZone(zone).toLocalDate();
         List<String> observationTimes = new ArrayList<>(frames.size());
         for (Evidence frame : frames) {
             observationTimes.add(frame.knownTime ? observationTime(frame.time, zone, queryDate, korean) : null);
@@ -455,7 +519,7 @@ final class EyesOnQuery {
             String time = observationTimes.get(index);
             boolean live = frame.episode == null;
             String label;
-            if (live) {
+            if (live && time == null) {
                 label = korean ? "지금" : "now";
             } else if (time == null) {
                 label = korean ? "전에 저장한 장면(시각 미상)" : "in the saved scene (time unknown)";
@@ -467,13 +531,12 @@ final class EyesOnQuery {
             }
             labels.add(label);
             grounded.append("\nImage ").append(index + 1).append(" time label: ").append(JSONObject.quote(label));
-            if (live && time != null) grounded.append(" (observed ").append(time).append(")");
         }
         grounded.append(korean ? "\nAnswer in Korean. " : "\nAnswer in the question's language. ")
-                .append("Use each scene's time label in natural speech. "
-                + "For a comparison, use both labels in the answer. Keep times approximate. "
+                .append("Use the observation times that answer the question. "
+                + "Keep times approximate and refer to scenes in natural speech. "
                 + "If the target is not visible at a time, say so for that time.");
-        return new TimeContext(grounded.toString(), labels, korean);
+        return new TimeContext(grounded.toString(), labels, korean, true);
     }
 
     private static String observationTime(long millis, ZoneId zone, LocalDate queryDate, boolean korean) {
@@ -495,9 +558,33 @@ final class EyesOnQuery {
         return korean ? day + clock + "쯤" : day + "around " + clock;
     }
 
-    private static String evidenceLabel(List<Evidence> frames) {
-        List<String> ids = new ArrayList<>();
-        for (Evidence evidence : frames) ids.add(evidence.streamId.substring(0, 8) + "/" + evidence.frameId);
-        return String.join(", ", ids);
+    private static String episodeMetadata(File folder) {
+        File record = new File(folder, "episode.json");
+        if (record.length() > 16384) return null;
+        try {
+            return new String(Files.readAllBytes(record.toPath()), StandardCharsets.UTF_8);
+        } catch (IOException unavailable) {
+            return null;
+        }
+    }
+
+    private static String withReplyContext(String prompt, ReplyContext reply) {
+        if (reply == null) return prompt;
+        String instruction = "A reply to an earlier answer. Use the live frame for visual evidence.\nEarlier question: ";
+        String answerLabel = "\nEarlier answer: ";
+        String newLabel = "\nFollow-up question and frame:\n";
+        int available = MAX_VLM_QUESTION - prompt.length() - instruction.length()
+                - answerLabel.length() - newLabel.length();
+        if (available <= 0) return prompt;
+        String question = contextExcerpt(reply.question(), Math.min(280, available / 3));
+        String answer = contextExcerpt(reply.answer(), Math.min(420, available - question.length()));
+        return instruction + question + answerLabel + answer + newLabel + prompt;
+    }
+
+    private static String contextExcerpt(String value, int limit) {
+        String sanitized = value.replace('<', ' ').replace('\n', ' ').replace('\r', ' ');
+        int end = Math.min(sanitized.length(), limit);
+        if (end > 0 && Character.isHighSurrogate(sanitized.charAt(end - 1))) end--;
+        return sanitized.substring(0, end).trim();
     }
 }
